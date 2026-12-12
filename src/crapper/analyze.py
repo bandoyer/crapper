@@ -1,7 +1,10 @@
 """Turn source files and coverage into CRAP entries."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
+from crapper.changes import ChangedSelection, classify_file_functions
 from crapper.coverage import CoverageBundle
 from crapper.crap import make_entry, sort_entries
 from crapper.discover import language_of
@@ -36,6 +39,8 @@ def analyze_files(
     files: list[Path],
     project_root: Path,
     bundle: CoverageBundle | None,
+    *,
+    changed_selection: ChangedSelection | None = None,
 ) -> list[Entry]:
     root = project_root.resolve()
     if bundle is not None:
@@ -47,10 +52,12 @@ def analyze_files(
         if language is None:
             continue
         source = file.read_text(encoding="utf-8", errors="replace")
-        try:
-            relative = file.relative_to(root).as_posix()
-        except ValueError:
-            relative = file.as_posix()
-        for function in functions_in_file(language, source, relative, str(root)):
-            entries.append(make_entry(function, _coverage(bundle, function)))
+        relative = _source_path(file, root)
+        functions = functions_in_file(language, source, relative, str(root))
+        classifications = (
+            classify_file_functions(changed_selection, file, root, source, functions)
+            if changed_selection else [None] * len(functions)
+        )
+        for function, changed in zip(functions, classifications, strict=True):
+            entries.append(make_entry(function, _coverage(bundle, function), changed=changed))
     return sort_entries(entries)

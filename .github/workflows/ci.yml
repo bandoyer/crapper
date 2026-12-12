@@ -58,20 +58,21 @@ jobs:
       - name: A second run prints the help without installing
         shell: cmd
         run: |
-          call crapper.cmd --help > second.txt
-          if errorlevel 1 (type second.txt & exit /b 1)
+          call crapper.cmd --help > second.txt 2> second.err
+          if errorlevel 1 (type second.txt second.err & exit /b 1)
           type second.txt
-          findstr /c:"Successfully installed" second.txt && exit /b 1
+          findstr /c:"Successfully installed" second.txt second.err && exit /b 1
           findstr /c:"Usage: crapper" second.txt || exit /b 1
       # An install cut short leaves python.exe without crapper; the next run installs again.
       - name: An install cut short is made again
         shell: cmd
         run: |
           .venv\Scripts\python.exe -m pip uninstall -y crapper || exit /b 1
-          call crapper.cmd --help > third.txt
-          if errorlevel 1 (type third.txt & exit /b 1)
+          call crapper.cmd --help > third.txt 2> third.err
+          if errorlevel 1 (type third.txt third.err & exit /b 1)
           type third.txt
-          findstr /c:"Successfully installed" third.txt || exit /b 1
+          findstr /c:"Successfully installed" third.err || exit /b 1
+          findstr /c:"Successfully installed" third.txt && exit /b 1
           findstr /c:"Usage: crapper" third.txt || exit /b 1
       # With no report on disk, Open scores 0% and CRAP 6, above the threshold.
       - name: crapper's exit status reaches the caller

@@ -110,6 +110,8 @@ def functions_in_source(
                             path=path,
                             language="java",
                             jacoco_class=_qualify(package, names, "$"),
+                            start_byte=node.start_byte,
+                            end_byte=node.end_byte,
                         )
                     )
             continue

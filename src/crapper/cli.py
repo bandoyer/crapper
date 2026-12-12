@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import math
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from crapper.analyze import analyze_files
-from crapper.coverage import CoverageBundle, load_bundle
+from crapper.changes import (
+    ChangedSelection,
+    DirtyWorktreeError,
+    GitError,
+    git_output,
+    select_changed_since,
+)
+from crapper.coverage import CoverageBundle, load_bundle, report_versions
 from crapper.discover import (
     CLOJURE_TEST_SUFFIXES,
     GO_TEST_SUFFIX,
@@ -21,8 +27,9 @@ from crapper.discover import (
     language_of,
 )
 from crapper.metrics import write_metrics
-from crapper.report import format_report
-from crapper.runners import collect_coverage, run_coverage
+from crapper.model import Entry
+from crapper.report import format_changed_report, format_json_report, format_report
+from crapper.runners import collect_coverage, redirect_stdout_to_stderr, run_coverage
 
 _SKIPPED_DIRS = ", ".join(sorted(SKIP_DIRS | TEST_DIRS))
 _TEST_PATTERNS = ", ".join(
@@ -55,11 +62,15 @@ Options:
                                 May be repeated.
   --changed                     Analyze added and modified source files from
                                 git status.
+  --changed-since <commit>      Analyze committed source changes between
+                                <commit> and HEAD, and classify functions.
   --no-coverage                 Score complexity only. Coverage and CRAP are N/A.
   --use-existing-coverage       Read coverage already on disk. Do not rerun tests.
   --coverage-command <cmd>      Run this command instead of the per-language
                                 coverage tools, then read the reports it wrote.
-  --threshold <number>          Exit 2 when the worst CRAP score is above this.
+  --threshold <number>          Exit 2 when the worst CRAP score is above this
+                                (changed functions only with --changed-since).
+  --format <text|json>          Output format: text (default) or json.
 
 Arguments:
   path              File or directory to analyze. Test paths are included when
@@ -107,6 +118,8 @@ class Options:
     coverage_command: str | None = None
     threshold: float | None = None
     changed: bool = False
+    changed_since: str | None = None
+    output_format: str = "text"
 
 
 def _take(args: list[str], index: int, option: str) -> str:
@@ -162,6 +175,17 @@ def parse_args(argv: list[str] | None = None) -> Options:
                 options.changed = True
                 index += 1
                 continue
+            if arg == "--changed-since":
+                options.changed_since = _take(args, index, arg)
+                index += 2
+                continue
+            if arg == "--format":
+                value = _take(args, index, arg)
+                if value not in {"text", "json"}:
+                    raise ValueError("--format must be text or json")
+                options.output_format = value
+                index += 2
+                continue
             if arg.startswith("-"):
                 raise ValueError(f"Unknown option: {arg}")
             options.positionals.append(arg)
@@ -174,25 +198,17 @@ def parse_args(argv: list[str] | None = None) -> Options:
             message=f"--no-coverage cannot be combined with --coverage-command\n\n{HELP}",
             exit_code=1,
         )
+    if options.changed and options.changed_since:
+        return Options(
+            action="help",
+            message=f"--changed cannot be combined with --changed-since\n\n{HELP}",
+            exit_code=1,
+        )
     return options
 
 
-class GitError(Exception):
-    """git could not describe the working tree. `code` is git's status."""
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
-def _git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(root), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+class CoverageError(Exception):
+    """Coverage collection failed in `--changed-since` mode."""
 
 
 def _changed_files(root: Path) -> list[Path]:
@@ -203,27 +219,15 @@ def _changed_files(root: Path) -> list[Path]:
     `--root` can be a subdirectory. Deleted files are left out.
     """
 
-    top_result = _git(root, ["rev-parse", "--show-toplevel"])
-    if top_result.returncode != 0:
-        raise GitError(top_result.returncode, top_result.stderr.strip() or "git status failed")
-    status = _git(
+    top = Path(git_output(root, ["rev-parse", "--show-toplevel"], "git status failed").strip())
+    status = git_output(
         root,
-        [
-            "status",
-            "--porcelain",
-            "-z",
-            "--no-renames",
-            "--untracked-files=all",
-            "--",
-            ".",
-        ],
+        ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", "."],
+        "git status failed",
     )
-    if status.returncode != 0:
-        raise GitError(status.returncode, status.stderr.strip() or "git status failed")
-    top = Path(top_result.stdout.strip())
     limit = root.resolve()
     found: list[Path] = []
-    for entry in status.stdout.split("\0"):
+    for entry in status.split("\0"):
         if len(entry) < 4:
             continue
         path = (top / entry[3:]).resolve()
@@ -293,30 +297,60 @@ def _show_help(options: Options) -> int:
     return options.exit_code
 
 
-def _coverage_bundle(options: Options, root: Path, files: list[Path]):
+def _coverage_bundle(options: Options, root: Path, files: list[Path]) -> CoverageBundle | None:
     if options.no_coverage:
         return None
     if options.use_existing_coverage:
         return load_bundle(root)
-    if not options.coverage_command:
-        return load_bundle(root, collect_coverage(root, files))
-    status = run_coverage(root, files, options.coverage_command)
-    if status not in (0, None):
-        return CoverageBundle()
-    return load_bundle(root)
+
+    strict = options.changed_since is not None
+    if options.coverage_command:
+        previous = report_versions(root) if strict else None
+        status = run_coverage(root, files, options.coverage_command)
+        if status not in (0, None):
+            if strict:
+                raise CoverageError(f"Coverage command exited {status}.")
+            return CoverageBundle()
+        bundle = load_bundle(root, previous=previous)
+    else:
+        failures = [] if strict else None
+        reports = collect_coverage(root, files, failures=failures)
+        if failures:
+            raise CoverageError("; ".join(failures))
+        bundle = load_bundle(root, reports)
+
+    if strict and not bundle.has_data():
+        raise CoverageError("No readable coverage report was produced.")
+    return bundle
 
 
-def _threshold_status(options: Options, entries) -> int:
-    if options.threshold is None:
-        return 0
-    scored = [entry.crap for entry in entries if entry.crap is not None]
-    if scored and max(scored) > options.threshold:
-        print(
-            f"CRAP threshold exceeded: {max(scored):.1f} > {options.threshold:.1f}",
-            file=sys.stderr,
+def _emit_report(
+    options: Options, entries: list[Entry], selection: ChangedSelection | None, exceeded: bool,
+) -> None:
+    if options.output_format == "json":
+        text = format_json_report(
+            entries,
+            threshold=options.threshold,
+            threshold_exceeded=exceeded,
+            base=selection.base_ref if selection else None,
+            base_commit=selection.base_commit if selection else None,
+            head_commit=selection.head_commit if selection else None,
         )
-        return 2
-    return 0
+    elif selection is not None:
+        text = format_changed_report(entries, selection.base_ref, options.threshold)
+    else:
+        text = format_report(entries)
+    print(text, end="", flush=True)
+
+
+def _comparison(options: Options, root: Path) -> ChangedSelection | None:
+    if options.changed_since is None:
+        return None
+    existing, filters = _positionals(root, options.positionals)
+    return select_changed_since(
+        root, options.changed_since, source_roots=options.source_roots,
+        existing=existing, filters=filters,
+    )
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -326,20 +360,49 @@ def run(argv: list[str] | None = None) -> int:
 
     root = options.project_root.resolve()
     try:
-        files = select_files(options)
+        selection = _comparison(options, root)
+        files = sorted(selection.files, key=Path.as_posix) if selection else select_files(options)
+        if not files:
+            metrics = write_metrics([], root)
+            if options.output_format == "json":
+                _emit_report(options, [], selection, False)
+            else:
+                print("No source files to analyze.")
+            print(f"Wrote {metrics}", file=sys.stderr)
+            return 0
+
+        with redirect_stdout_to_stderr(options.output_format == "json"):
+            bundle = _coverage_bundle(options, root, files)
+        if selection and not (options.no_coverage or options.use_existing_coverage):
+            if _comparison(options, root) != selection:
+                raise DirtyWorktreeError("Git comparison changed during coverage collection.")
+        entries = analyze_files(files, root, bundle, changed_selection=selection)
+    except DirtyWorktreeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except CoverageError as exc:
+        print(f"Coverage collection failed: {exc}", file=sys.stderr)
+        return 1
     except GitError as exc:
         print(str(exc), file=sys.stderr)
         return exc.code
-    if not files:
-        print("No source files to analyze.")
-        print(f"Wrote {write_metrics([], root)}", file=sys.stderr)
-        return 0
 
-    entries = analyze_files(files, root, _coverage_bundle(options, root, files))
     metrics = write_metrics(entries, root)
-    print(format_report(entries), end="", flush=True)
+    worst = max(
+        (e.crap for e in entries if e.crap is not None and e.changed is not False),
+        default=None,
+    )
+    exceeded = options.threshold is not None and worst is not None and worst > options.threshold
+    _emit_report(options, entries, selection, exceeded)
     print(f"Wrote {metrics}", file=sys.stderr)
-    return _threshold_status(options, entries)
+    if exceeded:
+        scope = " for changed functions" if selection is not None else ""
+        print(
+            f"CRAP threshold exceeded{scope}: {worst:.1f} > {options.threshold:.1f}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -181,14 +181,14 @@ def test_selects_directories_filters_and_changed_files(tmp_path, monkeypatch, ca
     assert "No source files" in capsys.readouterr().out
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.changes.subprocess.run",
         _git_status(tmp_path, " M src/demo/core.clj\0"),
     )
     assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 0
     assert ':name "choose"' in (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8")
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.changes.subprocess.run",
         lambda *_args, **_kwargs: _Completed(128, "", "fatal: not a git repository"),
     )
     assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 128
@@ -257,7 +257,7 @@ def test_changed_files_follow_git_status(tmp_path, monkeypatch, capsys):
             return _Completed(0, f"{tmp_path.resolve()}\n")
         return _Completed(0, " M x\0?? sources/keep.py\0")
 
-    monkeypatch.setattr("crapper.cli.subprocess.run", fake)
+    monkeypatch.setattr("crapper.changes.subprocess.run", fake)
     found = _changed_files(tmp_path)
     assert seen["check"] is False
     assert seen["capture_output"] is True
@@ -269,7 +269,7 @@ def test_changed_files_follow_git_status(tmp_path, monkeypatch, capsys):
     assert found == [named.resolve(), keep.resolve()]
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.changes.subprocess.run",
         lambda *_a, **_k: _Completed(1, "", "git failed"),
     )
     with pytest.raises(GitError, match="git failed") as failed:
@@ -278,7 +278,7 @@ def test_changed_files_follow_git_status(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().err == ""
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.changes.subprocess.run",
         lambda *_a, **_k: _Completed(128, "", ""),
     )
     with pytest.raises(GitError, match="git status failed") as silent:
@@ -302,7 +302,7 @@ def test_changed_selection_ignores_files_git_did_not_name(tmp_path, monkeypatch,
     _write(tmp_path, "src/other.clj", "(ns demo.other)\n\n(defn other [] 1)\n")
 
     monkeypatch.setattr(
-        "crapper.cli.subprocess.run",
+        "crapper.changes.subprocess.run",
         _git_status(tmp_path, "?? src/kept.clj\0"),
     )
     assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 0

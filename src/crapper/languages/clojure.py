@@ -338,11 +338,19 @@ def _remember_form(
     name = _defn_name(form_text)
     if name is None:
         return
+    # Forms are disjoint and in source order. Encode each gap just once.
+    previous_end = forms[-1]["end"] if forms else 0
+    previous_byte = forms[-1]["end_byte"] if forms else 0
+    start_byte = previous_byte + len(source[previous_end:start].encode("utf-8"))
+    end_byte = start_byte + len(form_text.encode("utf-8"))
     forms.append(
         {
             "name": name,
             "start_line": start_line,
             "end_line": line,
+            "end": end + 1,
+            "start_byte": start_byte,
+            "end_byte": end_byte,
             "text": form_text,
         }
     )
@@ -439,13 +447,15 @@ def functions_in_source(
     namespace = declared_namespace(source) or namespace_from_path(path, source_root)
     return [
         Function(
-            name=item["name"],
+            name=form["name"],
             namespace=namespace,
-            complexity=item["complexity"],
-            start_line=item["start_line"],
-            end_line=item["end_line"],
+            complexity=cyclomatic_complexity(form["text"]),
+            start_line=form["start_line"],
+            end_line=form["end_line"],
             path=path,
             language="clojure",
+            start_byte=form["start_byte"],
+            end_byte=form["end_byte"],
         )
-        for item in extract_functions(source)
+        for form in _extract_top_level_defns(source)
     ]

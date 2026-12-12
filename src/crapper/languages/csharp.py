@@ -96,6 +96,8 @@ def functions_in_source(
                         end_line=end_line(node),
                         path=path,
                         language="csharp",
+                        start_byte=node.start_byte,
+                        end_byte=node.end_byte,
                     )
                 )
             continue

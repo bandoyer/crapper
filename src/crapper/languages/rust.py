@@ -353,6 +353,8 @@ def _record_function(data: bytes, node, modules: list[str], path: str) -> Functi
         end_line=end_line(node),
         path=path,
         language="rust",
+        start_byte=node.start_byte,
+        end_byte=node.end_byte,
     )
 
 

@@ -25,7 +25,7 @@ goto made
 python -m venv "%ROOT%.venv"
 :made
 if errorlevel 1 goto failed
-"%PY%" -m pip install -e "%ROOT%."
+"%PY%" -m pip install -e "%ROOT%." 1>&2
 if errorlevel 1 goto failed
 :run
 "%PY%" -m crapper %*

@@ -26,8 +26,11 @@ The first run creates `.venv` and installs the tool. On Windows, run `crapper.cm
 ./crapper --use-existing-coverage        # read reports already on disk
 ./crapper src/demo/core.clj src/ui       # these files and trees
 ./crapper --changed                      # git additions and edits
+./crapper --changed-since main           # committed changes since main, function-level
+./crapper --changed-since main --format json --threshold 30
 ./crapper combat                         # path fragment, same idea as crap4clj
 ./crapper --threshold 30                 # exit 2 when the worst score is higher
+./crapper --format json                  # machine-readable JSON on stdout
 ```
 
 ## Snapshot
@@ -55,6 +58,68 @@ uml-viewer groups entries by `:namespace` and joins each operation on `:name`. `
 | C# | `Namespace.Class`, or `Namespace.Outer.Inner` | the method name; a constructor's is its class's |
 
 Rename or move is a new entry. There is no identity matching across runs.
+
+## Which functions changed?
+
+`--changed` uses `git status`. Use `--changed-since <commit>` to compare a commit
+directly with `HEAD`. To exclude work another branch picked up after you branched,
+pass the merge base. You can narrow the comparison with `--root`, `--source-root`,
+paths or filters.
+
+```bash
+./crapper --changed-since "$(git merge-base main HEAD)" --threshold 30
+./crapper --changed-since HEAD~1 src/App --format json
+```
+
+Crapper scores every function in the changed source files. Only new or edited
+functions can fail the threshold. A score above the limit exits with code 2.
+The text report lists unchanged functions separately and marks any above the
+limit. All scores use current coverage. The EDN snapshot keeps the same fields.
+
+Crapper matches each definition once by namespace, name and source text.
+It uses the same parser for both revisions and follows Git's rename detection.
+Moving a function within a file or renaming the file leaves the function
+unchanged. Editing one overload leaves the others unchanged. Removing lines,
+changing comments or reformatting inside a function counts as an edit.
+A nested function or lambda belongs to its parent unless the parser scores it
+separately. Deleted functions have no current score.
+
+Commit or stash edits to tracked source files in scope before comparing.
+Crapper checks again after it runs coverage. An invalid revision returns Git's
+error code. Uncommitted edits or failed coverage collection exit with code 1.
+These errors leave the snapshot untouched. A custom command must write a
+readable report. Crapper ignores files whose modification times did not change.
+Use `--use-existing-coverage` to reuse reports or `--no-coverage` for complexity alone.
+
+## JSON output
+
+`--format json` writes one object to stdout, even for an empty selection or a
+threshold failure. Coverage commands write to stderr. Outside a commit
+comparison, `base`, `base_commit`, `head_commit` and `changed` are `null`.
+
+```json
+{
+  "base": "main",
+  "base_commit": "0123456789abcdef...",
+  "head_commit": "fedcba9876543210...",
+  "threshold": 30.0,
+  "threshold_exceeded": false,
+  "entries": [
+    {
+      "path": "src/Service.cs",
+      "language": "csharp",
+      "namespace": "Demo.Service",
+      "name": "Handle",
+      "start_line": 20,
+      "end_line": 24,
+      "complexity": 2,
+      "coverage": 100.0,
+      "crap": 2.0,
+      "changed": true
+    }
+  ]
+}
+```
 
 ## What each language counts
 
