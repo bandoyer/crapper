@@ -45,11 +45,6 @@ def analyze_files(
     root = project_root.resolve()
     if bundle is not None:
         bundle.bind_sources([_source_path(file.resolve(), root) for file in files], root)
-    changed_by_path = (
-        {item.path.resolve(): item for item in changed_selection.files}
-        if changed_selection is not None
-        else None
-    )
     entries: list[Entry] = []
     for file in files:
         file = file.resolve()
@@ -57,29 +52,12 @@ def analyze_files(
         if language is None:
             continue
         source = file.read_text(encoding="utf-8", errors="replace")
-        try:
-            relative = file.relative_to(root).as_posix()
-        except ValueError:
-            relative = file.as_posix()
+        relative = _source_path(file, root)
         functions = functions_in_file(language, source, relative, str(root))
-        if changed_selection is not None and changed_by_path is not None:
-            changed_file = changed_by_path.get(file)
-            if changed_file is not None:
-                classifications: list[bool | None] = list(
-                    classify_file_functions(
-                        changed_file,
-                        source,
-                        functions,
-                        relative,
-                        root,
-                        changed_selection.repo_root,
-                        changed_selection.base_commit,
-                    )
-                )
-            else:
-                classifications = [True] * len(functions)
-        else:
-            classifications = [None] * len(functions)
+        classifications = (
+            classify_file_functions(changed_selection, file, root, source, functions)
+            if changed_selection else [None] * len(functions)
+        )
         for function, changed in zip(functions, classifications, strict=True):
             entries.append(make_entry(function, _coverage(bundle, function), changed=changed))
     return sort_entries(entries)

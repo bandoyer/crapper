@@ -59,31 +59,43 @@ uml-viewer groups entries by `:namespace` and joins each operation on `:name`. `
 
 Rename or move is a new entry. There is no identity matching across runs.
 
-## Changed-since and JSON output
+## Which functions changed?
 
-`--changed-since <commit>` measures committed source changes between `<commit>` and `HEAD`, distinct from `--changed` (working-tree `git status`). It respects `--root` and can be narrowed with `--source-root`, explicit paths, or path filters:
+`--changed` uses `git status`. Use `--changed-since <commit>` to compare a commit
+directly with `HEAD`. To exclude work another branch picked up after you branched,
+pass the merge base. You can narrow the comparison with `--root`, `--source-root`,
+paths or filters.
 
 ```bash
-./crapper --changed-since main --threshold 30
+./crapper --changed-since "$(git merge-base main HEAD)" --threshold 30
 ./crapper --changed-since HEAD~1 src/App --format json
 ```
 
-### Function classification
+Crapper scores every function in the changed source files. Only new or edited
+functions can fail the threshold. A score above the limit exits with code 2.
+The text report lists unchanged functions separately and marks any above the
+limit. All scores use current coverage. The EDN snapshot keeps the same fields.
 
-For each added, modified, or renamed non-test source file between `<commit>` and `HEAD`, crapper parses functions at `<commit>` and `HEAD` with the language parsers and compares exact `(namespace, name, owned source)` fingerprints:
+Crapper matches each definition once by namespace, name and source text.
+It uses the same parser for both revisions and follows Git's rename detection.
+Moving a function within a file or renaming the file leaves the function
+unchanged. Editing one overload leaves the others unchanged. Removing lines,
+changing comments or reformatting inside a function counts as an edit.
+A nested function or lambda belongs to its parent unless the parser scores it
+separately. Deleted functions have no current score.
 
-- New and edited functions, methods, and constructors — including deletion-only edits inside a surviving body — classify as changed (`"changed": true`).
-- Untouched siblings in the same file, line-number shifts, and pure file renames classify as unchanged (`"changed": false`). Deleted functions and deleted files have no current score.
-- Overloads are matched by exact fingerprint multiplicity, so editing or inserting one overload leaves untouched overloads unchanged.
-- Nested function and lambda ownership follows each parser: local functions and lambdas count inside their enclosing member, while separately scored nested entries (such as TypeScript inline Express route callbacks) are masked out of their enclosing function's owned source.
+Commit or stash edits to tracked source files in scope before comparing.
+Crapper checks again after it runs coverage. An invalid revision returns Git's
+error code. Uncommitted edits or failed coverage collection exit with code 1.
+These errors leave the snapshot untouched. A custom command must write a
+readable report. Crapper ignores files whose modification times did not change.
+Use `--use-existing-coverage` to reuse reports or `--no-coverage` for complexity alone.
 
-### Thresholds and preexisting violations
+## JSON output
 
-With `--changed-since`, `--threshold` gates only changed functions (`"changed": true`), exiting `2` when the worst changed score exceeds the threshold. Unchanged functions in the selected files remain scored and visible in a separate text section (with preexisting violations above `--threshold` noted without failing the exit code) and in JSON entries (`"changed": false`). `.metrics/crap.edn` keeps its existing shape for uml-viewer.
-
-### JSON format
-
-`--format json` writes a single JSON object to stdout in any mode, including empty results and threshold violations (exit `2`):
+`--format json` writes one object to stdout, even for an empty selection or a
+threshold failure. Coverage commands write to stderr. Outside a commit
+comparison, `base`, `base_commit`, `head_commit` and `changed` are `null`.
 
 ```json
 {
@@ -108,21 +120,6 @@ With `--changed-since`, `--threshold` gates only changed functions (`"changed": 
   ]
 }
 ```
-
-Outside `--changed-since`, `base`, `base_commit`, `head_commit`, and each entry's `changed` field are `null`. When `--format json` is active, coverage subprocess stdout is redirected to stderr so verbose test runners never corrupt stdout JSON.
-
-### Failure behavior
-
-- Invalid Git commits, missing `HEAD`, or running outside a Git repository exit with Git's non-zero status and leave `.metrics/crap.edn` untouched.
-- Uncommitted staged or unstaged changes to tracked source files in scope fail with exit `1` instead of silently scoring dirty working-tree content as committed `HEAD`. Commit or stash changes first, or use `--changed`.
-- In `--changed-since` mode, failed coverage collection (a non-zero collector or `--coverage-command` exit, missing build file/tool, or no readable coverage report produced) exits `1` and leaves `.metrics/crap.edn` untouched rather than scoring 0% as a passing run. Use `--no-coverage` or `--use-existing-coverage` when you explicitly want to skip running coverage.
-
-### Limitations
-
-- Classification compares exact normalized source owned by each parsed member: formatting or comment changes inside a function body mark it changed, while edits outside functions (imports, fields, comments between functions) do not.
-- Renaming a function or changing its enclosing type/namespace marks the member at `HEAD` as changed.
-- `--changed-since <commit>` compares `<commit>` directly against `HEAD`; pass `$(git merge-base main HEAD)` if you want merge-base diffing against a diverged branch.
-- File rename tracking uses Git's `-M` rename detection.
 
 ## What each language counts
 

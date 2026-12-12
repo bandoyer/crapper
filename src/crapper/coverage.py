@@ -448,6 +448,13 @@ class CoverageBundle:
     source_parts: list[tuple[str, ...]] = field(default_factory=list)
     root: Path | None = None
 
+    def has_data(self) -> bool:
+        """A file name alone does not give a run any coverage measurements."""
+        return bool(
+            self.go_profile or self.jacoco or any(self.form_html.values())
+            or any(record or getattr(record, "branches", None) for record in self.lcov.values())
+        )
+
     def bind_sources(self, paths: list[str], root: Path | None = None) -> None:
         """Remember project files, relative to `root`, so a short path cannot take a longer file's report."""
 

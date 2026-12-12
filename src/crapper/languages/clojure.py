@@ -338,13 +338,17 @@ def _remember_form(
     name = _defn_name(form_text)
     if name is None:
         return
-    start_byte = len(source[:start].encode("utf-8"))
+    # Forms are disjoint and in source order. Encode each gap just once.
+    previous_end = forms[-1]["end"] if forms else 0
+    previous_byte = forms[-1]["end_byte"] if forms else 0
+    start_byte = previous_byte + len(source[previous_end:start].encode("utf-8"))
     end_byte = start_byte + len(form_text.encode("utf-8"))
     forms.append(
         {
             "name": name,
             "start_line": start_line,
             "end_line": line,
+            "end": end + 1,
             "start_byte": start_byte,
             "end_byte": end_byte,
             "text": form_text,

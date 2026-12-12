@@ -17,23 +17,24 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+from crapper.coverage import Report
+from crapper.discover import is_test_file, language_of
+
 _REDIRECT_STDOUT: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "crapper_redirect_stdout", default=False
 )
 
 
 @contextlib.contextmanager
-def redirect_stdout_to_stderr() -> Iterator[None]:
+def redirect_stdout_to_stderr(enabled: bool) -> Iterator[None]:
     """Send child coverage commands' stdout to stderr so stdout stays machine-readable."""
 
-    token = _REDIRECT_STDOUT.set(True)
+    token = _REDIRECT_STDOUT.set(enabled)
     try:
         yield
     finally:
         _REDIRECT_STDOUT.reset(token)
 
-from crapper.coverage import Report
-from crapper.discover import is_test_file, language_of
 
 _MAVEN = [
     "mvn",
@@ -90,16 +91,6 @@ def _show(command: str | list[str]) -> str:
     return " ".join(shlex.quote(part) for part in command)
 
 
-def _stderr_stream():
-    """Return `sys.stderr` when it has a real file descriptor, else `subprocess.PIPE`."""
-
-    try:
-        sys.stderr.fileno()
-        return sys.stderr
-    except (AttributeError, OSError, ValueError):
-        return subprocess.PIPE
-
-
 def run_shell(command: str | list[str], cwd: Path) -> int:
     """Run a coverage command.
 
@@ -109,21 +100,9 @@ def run_shell(command: str | list[str], cwd: Path) -> int:
     """
 
     _warn(f"+ ({cwd}) {_show(command)}")
-    redirect = _REDIRECT_STDOUT.get()
+    output = {"stdout": 2} if _REDIRECT_STDOUT.get() else {}
     try:
-        if not redirect:
-            if isinstance(command, str):
-                completed = subprocess.run(command, cwd=cwd, shell=True)
-            else:
-                completed = subprocess.run(list(command), cwd=cwd)
-        else:
-            target = _stderr_stream()
-            if isinstance(command, str):
-                completed = subprocess.run(command, cwd=cwd, shell=True, stdout=target)
-            else:
-                completed = subprocess.run(list(command), cwd=cwd, stdout=target)
-            if target is subprocess.PIPE and completed.stdout:
-                sys.stderr.write(completed.stdout.decode("utf-8", errors="replace"))
+        completed = subprocess.run(command, cwd=cwd, shell=isinstance(command, str), **output)
     except OSError as exc:
         _warn(f"Coverage command failed to start: {exc}")
         return 127

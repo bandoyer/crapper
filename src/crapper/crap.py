@@ -46,7 +46,7 @@ def sort_entries(entries: list[Entry]) -> list[Entry]:
 
     def key(entry: Entry) -> tuple:
         if entry.crap is None:
-            return (1, -entry.complexity, entry.namespace, entry.name, entry.path, entry.start_line)
-        return (0, -entry.crap, entry.namespace, entry.name, entry.path, entry.start_line)
+            return (1, -entry.complexity, entry.namespace, entry.name, entry.path)
+        return (0, -entry.crap, entry.namespace, entry.name, entry.path)
 
     return sorted(entries, key=key)

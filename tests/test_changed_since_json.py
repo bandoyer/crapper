@@ -123,7 +123,7 @@ def test_changed_since_gates_changed_csharp_members_and_shows_preexisting(tmp_pa
     out = capsys.readouterr().out
     assert "Changed functions (3)" in out
     assert "Unchanged functions in changed files (1)" in out
-    assert "Preexisting violations above threshold 10.0: 1" in out
+    assert "Unchanged functions above threshold 10.0: 1" in out
     edn = (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8")
     assert ':name "Handle"' in edn and ':name "Legacy"' in edn
 
@@ -331,7 +331,7 @@ def test_failed_coverage_never_passes_in_changed_since(tmp_path, monkeypatch, ca
     assert code == 0 and data["entries"][0]["crap"] == 1.0
 
 
-@pytest.mark.parametrize("failure", ["nonzero", "no-output", "dirty-source"])
+@pytest.mark.parametrize("failure", ["nonzero", "no-output", "empty-record", "dirty-source"])
 def test_custom_coverage_must_measure_the_commit(tmp_path, monkeypatch, capsys, failure):
     base = _repo(tmp_path, {"app.py": "def tick(): return 1\n"})
     source = _write(tmp_path, "app.py", "def tick(): return 2\n")
@@ -340,6 +340,8 @@ def test_custom_coverage_must_measure_the_commit(tmp_path, monkeypatch, capsys, 
     stale = _write(tmp_path, "coverage/lcov.info", "SF:app.py\nDA:1,1\nend_of_record\n")
 
     def command(_cmd, cwd):
+        if failure == "empty-record":
+            _write(cwd, "target/coverage/lcov.info", "SF:app.py\nend_of_record\n")
         if failure == "dirty-source":
             source.write_text("def tick(): return 3\n", encoding="utf-8")
             _write(cwd, "target/coverage/lcov.info", stale.read_text())
@@ -356,7 +358,8 @@ def test_json_stdout_stays_valid_with_noisy_coverage_and_outside_changed_since(t
     base = _repo(tmp_path, {"src/app.py": "def greet(flag):\n    return 1 if flag else 0\n"})
     _write(tmp_path, "src/app.py", "def greet(flag):\n    return 2 if flag else 0\n")
     _commit(tmp_path)
-    _write(tmp_path, "coverage/lcov.info", "SF:src/app.py\nDA:1,0\nDA:2,0\nend_of_record\n")
+    # Old branch coverage would take precedence over the new line coverage if read.
+    _write(tmp_path, "coverage/lcov.info", "SF:src/app.py\nBRDA:2,0,0,0\nend_of_record\n")
 
     script = _write(
         tmp_path,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 
 from crapper.model import Entry
 
@@ -22,7 +23,7 @@ def _table_lines(
     *,
     name_width: int,
     namespace_width: int,
-    preexisting_threshold: float | None = None,
+    mark_above: float | None = None,
 ) -> list[str]:
     header = (
         f"{'Function':<{name_width}} {'Namespace':<{namespace_width}} "
@@ -31,12 +32,8 @@ def _table_lines(
     lines = [header, "-" * len(header)]
     for entry in entries:
         marker = ""
-        if (
-            preexisting_threshold is not None
-            and entry.crap is not None
-            and entry.crap > preexisting_threshold
-        ):
-            marker = f"  [preexisting > {preexisting_threshold:.1f}]"
+        if mark_above is not None and entry.crap is not None and entry.crap > mark_above:
+            marker = f"  [above {mark_above:.1f}]"
         lines.append(
             f"{entry.name:<{name_width}} {entry.namespace:<{namespace_width}} "
             f"{entry.complexity:4d} {_format_coverage(entry.coverage)} "
@@ -70,7 +67,6 @@ def format_changed_report(
     entries: list[Entry],
     base_ref: str,
     threshold: float | None = None,
-    preexisting_count: int = 0,
 ) -> str:
     """Text report for `--changed-since`, separating changed and unchanged functions."""
 
@@ -95,34 +91,15 @@ def format_changed_report(
                 unchanged,
                 name_width=name_width,
                 namespace_width=namespace_width,
-                preexisting_threshold=threshold,
+                mark_above=threshold,
             )
         )
-        if threshold is not None and preexisting_count:
-            lines.extend(
-                [
-                    "",
-                    f"Preexisting violations above threshold {threshold:.1f}: "
-                    f"{preexisting_count} (not failing threshold)",
-                ]
-            )
+        if threshold is not None:
+            count = sum(e.crap is not None and e.crap > threshold for e in unchanged)
+            if count:
+                lines.append(f"\nUnchanged functions above threshold {threshold:.1f}: {count} (excluded)")
     lines.append("")
     return "\n".join(lines)
-
-
-def _entry_dict(entry: Entry) -> dict:
-    return {
-        "path": entry.path,
-        "language": entry.language,
-        "namespace": entry.namespace,
-        "name": entry.name,
-        "start_line": entry.start_line,
-        "end_line": entry.end_line,
-        "complexity": entry.complexity,
-        "coverage": entry.coverage,
-        "crap": entry.crap,
-        "changed": entry.changed,
-    }
 
 
 def format_json_report(
@@ -142,6 +119,6 @@ def format_json_report(
         "head_commit": head_commit,
         "threshold": threshold,
         "threshold_exceeded": threshold_exceeded,
-        "entries": [_entry_dict(entry) for entry in entries],
+        "entries": [asdict(entry) for entry in entries],
     }
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
