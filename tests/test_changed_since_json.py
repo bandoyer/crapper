@@ -322,12 +322,6 @@ def test_failed_coverage_never_passes_in_changed_since(tmp_path, monkeypatch, ca
         assert "Coverage collection failed" in capsys.readouterr().err
         assert (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8") == sentinel
 
-    _use_real_runners(monkeypatch, runners.run_shell)
-    for snippet in ("import sys; sys.exit(3)", "pass"):
-        cmd = f'"{sys.executable}" -c "{snippet}"'
-        assert run(["--root", str(tmp_path), "--changed-since", base, "--coverage-command", cmd]) == 1
-        assert "Coverage collection failed" in capsys.readouterr().err
-
     def good(_cmd, cwd):
         _write(Path(cwd), "coverage/lcov.info", "SF:src/clock.ts\nDA:1,1\nend_of_record\n")
         return 0
@@ -337,10 +331,32 @@ def test_failed_coverage_never_passes_in_changed_since(tmp_path, monkeypatch, ca
     assert code == 0 and data["entries"][0]["crap"] == 1.0
 
 
+@pytest.mark.parametrize("failure", ["nonzero", "no-output", "dirty-source"])
+def test_custom_coverage_must_measure_the_commit(tmp_path, monkeypatch, capsys, failure):
+    base = _repo(tmp_path, {"app.py": "def tick(): return 1\n"})
+    source = _write(tmp_path, "app.py", "def tick(): return 2\n")
+    _commit(tmp_path)
+    metrics = _write(tmp_path, ".metrics/crap.edn", "previous")
+    stale = _write(tmp_path, "coverage/lcov.info", "SF:app.py\nDA:1,1\nend_of_record\n")
+
+    def command(_cmd, cwd):
+        if failure == "dirty-source":
+            source.write_text("def tick(): return 3\n", encoding="utf-8")
+            _write(cwd, "target/coverage/lcov.info", stale.read_text())
+        return 3 if failure == "nonzero" else 0
+
+    _use_real_runners(monkeypatch, command)
+    assert run(["--root", str(tmp_path), "--changed-since", base, "--coverage-command", "test"]) == 1
+    message = "Uncommitted changes" if failure == "dirty-source" else "Coverage collection failed"
+    assert message in capsys.readouterr().err
+    assert metrics.read_text() == "previous" and stale.exists()
+
+
 def test_json_stdout_stays_valid_with_noisy_coverage_and_outside_changed_since(tmp_path, capsys):
     base = _repo(tmp_path, {"src/app.py": "def greet(flag):\n    return 1 if flag else 0\n"})
     _write(tmp_path, "src/app.py", "def greet(flag):\n    return 2 if flag else 0\n")
     _commit(tmp_path)
+    _write(tmp_path, "coverage/lcov.info", "SF:src/app.py\nDA:1,0\nDA:2,0\nend_of_record\n")
 
     script = _write(
         tmp_path,

@@ -15,7 +15,7 @@ from crapper.changes import (
     GitError,
     select_changed_since,
 )
-from crapper.coverage import CoverageBundle, load_bundle
+from crapper.coverage import CoverageBundle, load_bundle, report_versions
 from crapper.discover import (
     CLOJURE_TEST_SUFFIXES,
     GO_TEST_SUFFIX,
@@ -343,12 +343,13 @@ def _coverage_bundle(options: Options, root: Path, files: list[Path]):
         if not _bundle_has_reports(bundle):
             raise CoverageError("Coverage collection wrote no readable coverage data.")
         return bundle
+    previous = report_versions(root) if strict else None
     status = run_coverage(root, files, options.coverage_command)
     if status not in (0, None):
         if strict:
             raise CoverageError(f"Coverage command exited {status}.")
         return CoverageBundle()
-    bundle = load_bundle(root)
+    bundle = load_bundle(root, previous=previous)
     if strict and status == 0 and not _bundle_has_reports(bundle):
         raise CoverageError("Coverage command exited 0, but wrote no readable coverage report.")
     return bundle
@@ -402,49 +403,46 @@ def _emit_report(
     print(text, end="", flush=True)
 
 
+def _comparison(options: Options, root: Path) -> ChangedSelection | None:
+    if options.changed_since is None:
+        return None
+    existing, filters = _positionals(root, options.positionals)
+    return select_changed_since(
+        root, options.changed_since, source_roots=options.source_roots,
+        existing=existing, filters=filters,
+    )
+
+
 def run(argv: list[str] | None = None) -> int:
     options = parse_args(argv)
     if options.action == "help":
         return _show_help(options)
 
     root = options.project_root.resolve()
-    selection: ChangedSelection | None = None
     try:
-        if options.changed_since is not None:
-            existing, filters = _positionals(root, options.positionals)
-            selection = select_changed_since(
-                root,
-                options.changed_since,
-                source_roots=options.source_roots,
-                existing=existing,
-                filters=filters,
-            )
-            files = [item.path for item in selection.files]
-        else:
-            files = select_files(options)
-    except GitError as exc:
-        print(str(exc), file=sys.stderr)
-        return exc.code
-    except DirtyWorktreeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
+        selection = _comparison(options, root)
+        files = [item.path for item in selection.files] if selection else select_files(options)
+        if not files:
+            metrics = write_metrics([], root)
+            if options.output_format == "json":
+                _emit_report(options, [], selection, False, 0)
+            else:
+                print("No source files to analyze.")
+            print(f"Wrote {metrics}", file=sys.stderr)
+            return 0
 
-    if not files:
-        metrics = write_metrics([], root)
-        if options.output_format == "json":
-            _emit_report(options, [], selection, False, 0)
-        else:
-            print("No source files to analyze.")
-        print(f"Wrote {metrics}", file=sys.stderr)
-        return 0
-
-    try:
         if options.output_format == "json":
             with redirect_stdout_to_stderr():
                 bundle = _coverage_bundle(options, root, files)
         else:
             bundle = _coverage_bundle(options, root, files)
+        if selection and not (options.no_coverage or options.use_existing_coverage):
+            if _comparison(options, root) != selection:
+                raise DirtyWorktreeError("Git comparison changed during coverage collection.")
         entries = analyze_files(files, root, bundle, changed_selection=selection)
+    except DirtyWorktreeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except CoverageError as exc:
         print(f"Coverage collection failed: {exc}", file=sys.stderr)
         return 1

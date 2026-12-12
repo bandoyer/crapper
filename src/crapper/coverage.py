@@ -554,6 +554,13 @@ def _reports_on_disk(root: Path) -> list[Report]:
     return [Report(path) for path in paths]
 
 
+def report_versions(root: Path) -> set[tuple[Path, int]]:
+    """Identify reports a custom command leaves untouched, without deleting user files."""
+    paths = [report.path for report in _reports_on_disk(root)]
+    paths.extend(root.glob("target/coverage/**/*.html"))
+    return {(path, path.stat().st_mtime_ns) for path in paths if path.is_file()}
+
+
 def _resolve_sources(text: str, module: Path) -> str:
     """Rewrite each relative `SF:` path as the absolute path under `module`."""
 
@@ -608,12 +615,14 @@ def _merge_jacoco(reports: list[Report]) -> dict[str, list[JacocoMethod]]:
     return merged
 
 
-def _merge_forms(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
+def _merge_forms(root: Path, skip: set[Path]) -> dict[str, dict[int, tuple[int, int]]]:
     coverage_dir = root / "target" / "coverage"
     found: dict[str, dict[int, tuple[int, int]]] = {}
     if not coverage_dir.is_dir():
         return found
     for html_path in coverage_dir.rglob("*.html"):
+        if html_path in skip:
+            continue
         text = _read(html_path)
         if not text or "forms covered" not in text:
             continue
@@ -623,16 +632,24 @@ def _merge_forms(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
     return found
 
 
-def load_bundle(root: Path, reports: list[Report] | None = None) -> CoverageBundle:
+def load_bundle(
+    root: Path,
+    reports: list[Report] | None = None,
+    *,
+    previous: set[tuple[Path, int]] | None = None,
+) -> CoverageBundle:
     """Coverage from `reports`, or from every report on disk when it is None."""
 
     if reports is None:
         reports = _reports_on_disk(root)
+    skip = {path for path, _ in previous & report_versions(root)} if previous else set()
+    if skip:
+        reports = [report for report in reports if report.path not in skip]
     go_profile = _merge_go(reports)
     jacoco = _merge_jacoco(reports)
     return CoverageBundle(
         lcov=_merge_lcov(reports),
         go_profile=go_profile or None,
         jacoco=jacoco or None,
-        form_html=_merge_forms(root),
+        form_html=_merge_forms(root, skip),
     )
