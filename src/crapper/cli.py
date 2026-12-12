@@ -9,6 +9,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from crapper.analyze import analyze_files
+from crapper.changes import (
+    ChangedSelection,
+    DirtyWorktreeError,
+    GitError,
+    select_changed_since,
+)
 from crapper.coverage import CoverageBundle, load_bundle
 from crapper.discover import (
     CLOJURE_TEST_SUFFIXES,
@@ -21,8 +27,8 @@ from crapper.discover import (
     language_of,
 )
 from crapper.metrics import write_metrics
-from crapper.report import format_report
-from crapper.runners import collect_coverage, run_coverage
+from crapper.report import format_changed_report, format_json_report, format_report
+from crapper.runners import collect_coverage, redirect_stdout_to_stderr, run_coverage
 
 _SKIPPED_DIRS = ", ".join(sorted(SKIP_DIRS | TEST_DIRS))
 _TEST_PATTERNS = ", ".join(
@@ -55,11 +61,15 @@ Options:
                                 May be repeated.
   --changed                     Analyze added and modified source files from
                                 git status.
+  --changed-since <commit>      Analyze committed source changes between
+                                <commit> and HEAD, and classify functions.
   --no-coverage                 Score complexity only. Coverage and CRAP are N/A.
   --use-existing-coverage       Read coverage already on disk. Do not rerun tests.
   --coverage-command <cmd>      Run this command instead of the per-language
                                 coverage tools, then read the reports it wrote.
-  --threshold <number>          Exit 2 when the worst CRAP score is above this.
+  --threshold <number>          Exit 2 when the worst CRAP score is above this
+                                (changed functions only with --changed-since).
+  --format <text|json>          Output format: text (default) or json.
 
 Arguments:
   path              File or directory to analyze. Test paths are included when
@@ -107,6 +117,8 @@ class Options:
     coverage_command: str | None = None
     threshold: float | None = None
     changed: bool = False
+    changed_since: str | None = None
+    output_format: str = "text"
 
 
 def _take(args: list[str], index: int, option: str) -> str:
@@ -162,6 +174,17 @@ def parse_args(argv: list[str] | None = None) -> Options:
                 options.changed = True
                 index += 1
                 continue
+            if arg == "--changed-since":
+                options.changed_since = _take(args, index, arg)
+                index += 2
+                continue
+            if arg == "--format":
+                value = _take(args, index, arg)
+                if value not in {"text", "json"}:
+                    raise ValueError("--format must be text or json")
+                options.output_format = value
+                index += 2
+                continue
             if arg.startswith("-"):
                 raise ValueError(f"Unknown option: {arg}")
             options.positionals.append(arg)
@@ -174,15 +197,17 @@ def parse_args(argv: list[str] | None = None) -> Options:
             message=f"--no-coverage cannot be combined with --coverage-command\n\n{HELP}",
             exit_code=1,
         )
+    if options.changed and options.changed_since:
+        return Options(
+            action="help",
+            message=f"--changed cannot be combined with --changed-since\n\n{HELP}",
+            exit_code=1,
+        )
     return options
 
 
-class GitError(Exception):
-    """git could not describe the working tree. `code` is git's status."""
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
+class CoverageError(Exception):
+    """Coverage collection failed in `--changed-since` mode."""
 
 
 def _git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -293,30 +318,88 @@ def _show_help(options: Options) -> int:
     return options.exit_code
 
 
+def _bundle_has_reports(bundle: CoverageBundle) -> bool:
+    return bool(bundle.lcov or bundle.go_profile or bundle.jacoco or bundle.form_html)
+
+
 def _coverage_bundle(options: Options, root: Path, files: list[Path]):
     if options.no_coverage:
         return None
     if options.use_existing_coverage:
         return load_bundle(root)
+    strict = options.changed_since is not None
     if not options.coverage_command:
-        return load_bundle(root, collect_coverage(root, files))
+        if not strict:
+            return load_bundle(root, collect_coverage(root, files))
+        failures: list[str] = []
+        reports = collect_coverage(root, files, failures=failures)
+        if reports is None:
+            return load_bundle(root)
+        failed = [report for report in reports if report.code != 0]
+        if failures or failed or not reports:
+            detail = "; ".join(failures) if failures else "Coverage collection failed."
+            raise CoverageError(detail)
+        bundle = load_bundle(root, reports)
+        if not _bundle_has_reports(bundle):
+            raise CoverageError("Coverage collection wrote no readable coverage data.")
+        return bundle
     status = run_coverage(root, files, options.coverage_command)
     if status not in (0, None):
+        if strict:
+            raise CoverageError(f"Coverage command exited {status}.")
         return CoverageBundle()
-    return load_bundle(root)
+    bundle = load_bundle(root)
+    if strict and status == 0 and not _bundle_has_reports(bundle):
+        raise CoverageError("Coverage command exited 0, but wrote no readable coverage report.")
+    return bundle
 
 
-def _threshold_status(options: Options, entries) -> int:
+def _evaluate_threshold(options: Options, entries) -> tuple[bool, float | None, int]:
+    """One threshold decision shared by text output, JSON output, and exit code."""
+
     if options.threshold is None:
-        return 0
-    scored = [entry.crap for entry in entries if entry.crap is not None]
-    if scored and max(scored) > options.threshold:
-        print(
-            f"CRAP threshold exceeded: {max(scored):.1f} > {options.threshold:.1f}",
-            file=sys.stderr,
+        return False, None, 0
+    if options.changed_since is not None:
+        gated = [entry for entry in entries if entry.changed is True]
+        preexisting = sum(
+            1
+            for entry in entries
+            if entry.changed is False and entry.crap is not None and entry.crap > options.threshold
         )
-        return 2
-    return 0
+    else:
+        gated = entries
+        preexisting = 0
+    scored = [entry.crap for entry in gated if entry.crap is not None]
+    worst = max(scored) if scored else None
+    return bool(worst is not None and worst > options.threshold), worst, preexisting
+
+
+def _emit_report(
+    options: Options,
+    entries,
+    selection: ChangedSelection | None,
+    threshold_exceeded: bool,
+    preexisting_count: int,
+) -> None:
+    if options.output_format == "json":
+        text = format_json_report(
+            entries,
+            threshold=options.threshold,
+            threshold_exceeded=threshold_exceeded,
+            base=selection.base_ref if selection else None,
+            base_commit=selection.base_commit if selection else None,
+            head_commit=selection.head_commit if selection else None,
+        )
+    elif selection is not None:
+        text = format_changed_report(
+            entries,
+            selection.base_ref,
+            threshold=options.threshold,
+            preexisting_count=preexisting_count,
+        )
+    else:
+        text = format_report(entries)
+    print(text, end="", flush=True)
 
 
 def run(argv: list[str] | None = None) -> int:
@@ -325,21 +408,62 @@ def run(argv: list[str] | None = None) -> int:
         return _show_help(options)
 
     root = options.project_root.resolve()
+    selection: ChangedSelection | None = None
     try:
-        files = select_files(options)
+        if options.changed_since is not None:
+            existing, filters = _positionals(root, options.positionals)
+            selection = select_changed_since(
+                root,
+                options.changed_since,
+                source_roots=options.source_roots,
+                existing=existing,
+                filters=filters,
+            )
+            files = [item.path for item in selection.files]
+        else:
+            files = select_files(options)
     except GitError as exc:
         print(str(exc), file=sys.stderr)
         return exc.code
+    except DirtyWorktreeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
     if not files:
-        print("No source files to analyze.")
-        print(f"Wrote {write_metrics([], root)}", file=sys.stderr)
+        metrics = write_metrics([], root)
+        if options.output_format == "json":
+            _emit_report(options, [], selection, False, 0)
+        else:
+            print("No source files to analyze.")
+        print(f"Wrote {metrics}", file=sys.stderr)
         return 0
 
-    entries = analyze_files(files, root, _coverage_bundle(options, root, files))
+    try:
+        if options.output_format == "json":
+            with redirect_stdout_to_stderr():
+                bundle = _coverage_bundle(options, root, files)
+        else:
+            bundle = _coverage_bundle(options, root, files)
+        entries = analyze_files(files, root, bundle, changed_selection=selection)
+    except CoverageError as exc:
+        print(f"Coverage collection failed: {exc}", file=sys.stderr)
+        return 1
+    except GitError as exc:
+        print(str(exc), file=sys.stderr)
+        return exc.code
+
     metrics = write_metrics(entries, root)
-    print(format_report(entries), end="", flush=True)
+    exceeded, worst, preexisting = _evaluate_threshold(options, entries)
+    _emit_report(options, entries, selection, exceeded, preexisting)
     print(f"Wrote {metrics}", file=sys.stderr)
-    return _threshold_status(options, entries)
+    if exceeded and worst is not None and options.threshold is not None:
+        scope = " for changed functions" if selection is not None else ""
+        print(
+            f"CRAP threshold exceeded{scope}: {worst:.1f} > {options.threshold:.1f}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
 
 
 def main(argv: list[str] | None = None) -> None:

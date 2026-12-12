@@ -7,12 +7,30 @@ failed run's report is still read, and its `Report.code` says the run failed.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+
+_REDIRECT_STDOUT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "crapper_redirect_stdout", default=False
+)
+
+
+@contextlib.contextmanager
+def redirect_stdout_to_stderr() -> Iterator[None]:
+    """Send child coverage commands' stdout to stderr so stdout stays machine-readable."""
+
+    token = _REDIRECT_STDOUT.set(True)
+    try:
+        yield
+    finally:
+        _REDIRECT_STDOUT.reset(token)
 
 from crapper.coverage import Report
 from crapper.discover import is_test_file, language_of
@@ -30,15 +48,27 @@ def _warn(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def _ran(language: str, module: Path, code: int, paths: list[Path]) -> list[Report]:
+def _fail(message: str, failures: list[str] | None) -> None:
+    _warn(message)
+    if failures is not None:
+        failures.append(message)
+
+
+def _ran(
+    language: str,
+    module: Path,
+    code: int,
+    paths: list[Path],
+    failures: list[str] | None = None,
+) -> list[Report]:
     """The reports at `paths` from a coverage run in `module` that exited `code`.
 
     A failed run that wrote a report has that report read, so the warning
     names it rather than claiming the language scores 0%.
     """
 
+    written = [str(path) for path in paths if path.is_file()]
     if code != 0:
-        written = [str(path) for path in paths if path.is_file()]
         if written:
             shown = written[0] + (f" and {len(written) - 1} more" if len(written) > 1 else "")
             _warn(
@@ -47,6 +77,10 @@ def _ran(language: str, module: Path, code: int, paths: list[Path]) -> list[Repo
             )
         else:
             _warn(f"{language} coverage exited {code} in {module}. {language} coverage will score 0%.")
+        if failures is not None:
+            failures.append(f"{language} coverage exited {code} in {module}.")
+    elif not written and failures is not None:
+        failures.append(f"{language} coverage exited 0 in {module}, but wrote no coverage report.")
     return [Report(path, module, code) for path in paths]
 
 
@@ -54,6 +88,16 @@ def _show(command: str | list[str]) -> str:
     if isinstance(command, str):
         return command
     return " ".join(shlex.quote(part) for part in command)
+
+
+def _stderr_stream():
+    """Return `sys.stderr` when it has a real file descriptor, else `subprocess.PIPE`."""
+
+    try:
+        sys.stderr.fileno()
+        return sys.stderr
+    except (AttributeError, OSError, ValueError):
+        return subprocess.PIPE
 
 
 def run_shell(command: str | list[str], cwd: Path) -> int:
@@ -65,11 +109,21 @@ def run_shell(command: str | list[str], cwd: Path) -> int:
     """
 
     _warn(f"+ ({cwd}) {_show(command)}")
+    redirect = _REDIRECT_STDOUT.get()
     try:
-        if isinstance(command, str):
-            completed = subprocess.run(command, cwd=cwd, shell=True)
+        if not redirect:
+            if isinstance(command, str):
+                completed = subprocess.run(command, cwd=cwd, shell=True)
+            else:
+                completed = subprocess.run(list(command), cwd=cwd)
         else:
-            completed = subprocess.run(list(command), cwd=cwd)
+            target = _stderr_stream()
+            if isinstance(command, str):
+                completed = subprocess.run(command, cwd=cwd, shell=True, stdout=target)
+            else:
+                completed = subprocess.run(list(command), cwd=cwd, stdout=target)
+            if target is subprocess.PIPE and completed.stdout:
+                sys.stderr.write(completed.stdout.decode("utf-8", errors="replace"))
     except OSError as exc:
         _warn(f"Coverage command failed to start: {exc}")
         return 127
@@ -450,9 +504,9 @@ def _modules_with(files: list[Path], suffix: str, marker: str, root: Path) -> li
     return sorted(modules)
 
 
-def _cover_clojure(root: Path) -> list[Report]:
+def _cover_clojure(root: Path, failures: list[str] | None = None) -> list[Report]:
     if not (root / "deps.edn").is_file() and not (root / "bb.edn").is_file():
-        _warn("No deps.edn or bb.edn; skipping Clojure coverage.")
+        _fail("No deps.edn or bb.edn; skipping Clojure coverage.", failures)
         return []
     code = run_shell(["clj", "-M:cov", "--lcov"], root)
     if code != 0:
@@ -460,13 +514,13 @@ def _cover_clojure(root: Path) -> list[Report]:
         _clean_clojure(root)
         code = run_shell(["clj", "-M:cov"], root)
     coverage = root / "target" / "coverage"
-    return _ran("Clojure", root, code, [coverage / "lcov.info", *_cloverage_html(coverage)])
+    return _ran("Clojure", root, code, [coverage / "lcov.info", *_cloverage_html(coverage)], failures)
 
 
-def _cover_java(root: Path, files: list[Path]) -> list[Report]:
+def _cover_java(root: Path, files: list[Path], failures: list[str] | None = None) -> list[Report]:
     modules = _modules_with(files, ".java", "pom.xml", root)
     if not modules:
-        _warn("No pom.xml; skipping Java coverage.")
+        _fail("No pom.xml; skipping Java coverage.", failures)
         return []
     reports = []
     for module in modules:
@@ -475,14 +529,14 @@ def _cover_java(root: Path, files: list[Path]) -> list[Report]:
         exec_file = module / "target" / "jacoco.exec"
         if exec_file.exists():
             exec_file.unlink()
-        reports += _ran("Java", module, run_shell(_MAVEN, module), [report])
+        reports += _ran("Java", module, run_shell(_MAVEN, module), [report], failures)
     return reports
 
 
-def _cover_go(root: Path, files: list[Path]) -> list[Report]:
+def _cover_go(root: Path, files: list[Path], failures: list[str] | None = None) -> list[Report]:
     modules = _modules_with(files, ".go", "go.mod", root)
     if not modules:
-        _warn("No go.mod; skipping Go coverage.")
+        _fail("No go.mod; skipping Go coverage.", failures)
         return []
     reports = []
     for module in modules:
@@ -491,7 +545,7 @@ def _cover_go(root: Path, files: list[Path]) -> list[Report]:
         if profile.exists():
             profile.unlink()
         code = run_shell(["go", "test", "./...", f"-coverprofile={profile}"], module)
-        reports += _ran("Go", module, code, [profile])
+        reports += _ran("Go", module, code, [profile], failures)
     return reports
 
 
@@ -508,10 +562,12 @@ def _remove_lcov(folder: Path) -> None:
         path.unlink()
 
 
-def _cover_typescript(root: Path, files: list[Path]) -> list[Report]:
+def _cover_typescript(
+    root: Path, files: list[Path], failures: list[str] | None = None
+) -> list[Report]:
     packages = typescript_packages(root, files)
     if not packages:
-        _warn("No package.json; skipping TypeScript coverage.")
+        _fail("No package.json; skipping TypeScript coverage.", failures)
         return []
     reports = []
     for package in packages:
@@ -519,17 +575,21 @@ def _cover_typescript(root: Path, files: list[Path]) -> list[Report]:
         try:
             command = typescript_command(package, files, report.parent)
         except PackageJsonError as exc:
-            _warn(str(exc))
+            _fail(str(exc), failures)
             continue
         if command is None:
-            _warn(f"No package.json test script in {package}; skipping TypeScript coverage.")
+            _fail(f"No package.json test script in {package}; skipping TypeScript coverage.", failures)
             continue
         if _needs_vitest_provider(command) and not _ensure_vitest_coverage(package):
+            if failures is not None:
+                failures.append(f"Vitest's coverage provider is missing in {package}.")
             continue
         _prepare_report(report)
         _remove_lcov(package)
         code = run_shell(command, package)
-        reports += _ran("TypeScript", package, code, [report, *package.glob("coverage/**/lcov.info")])
+        reports += _ran(
+            "TypeScript", package, code, [report, *package.glob("coverage/**/lcov.info")], failures
+        )
     return reports
 
 
@@ -564,13 +624,13 @@ def _record_python_lcov(
     return code or lcov_code
 
 
-def _cover_python(root: Path, files: list[Path]) -> list[Report]:
+def _cover_python(root: Path, files: list[Path], failures: list[str] | None = None) -> list[Report]:
     reports = []
     for package in python_roots(root, files):
         report = _coverage_report(root, package, "python")
         py = _python_executable(package)
         if not _ensure_python_module(py, package, "coverage"):
-            _warn(f"coverage is missing in {package}. Python coverage will score 0%.")
+            _fail(f"coverage is missing in {package}. Python coverage will score 0%.", failures)
             continue
         report.parent.mkdir(parents=True, exist_ok=True)
         data_file = report.parent / ".coverage"
@@ -578,24 +638,26 @@ def _cover_python(root: Path, files: list[Path]) -> list[Report]:
             py, _python_kind(py, package), data_file, report, python_sources(package, files)
         )
         code = _record_python_lcov(package, run_shell(run_cmd, package), data_file, lcov_cmd)
-        reports += _ran("Python", package, code, [report])
+        reports += _ran("Python", package, code, [report], failures)
     return reports
 
 
-def _cover_rust(root: Path, files: list[Path]) -> list[Report]:
+def _cover_rust(root: Path, files: list[Path], failures: list[str] | None = None) -> list[Report]:
     modules = rust_modules(root, files)
     if not modules:
-        _warn("No Cargo.toml; skipping Rust coverage.")
+        _fail("No Cargo.toml; skipping Rust coverage.", failures)
         return []
     kind = _rust_kind()
     if kind is None:
+        if failures is not None:
+            failures.append("Neither cargo-llvm-cov nor cargo-tarpaulin is available.")
         return []
     reports = []
     for module in modules:
         report = _coverage_report(root, module, "rust")
         report.parent.mkdir(parents=True, exist_ok=True)
         code = run_shell(rust_coverage_command(kind, report), module)
-        reports += _ran("Rust", module, code, [report])
+        reports += _ran("Rust", module, code, [report], failures)
     return reports
 
 
@@ -605,7 +667,7 @@ _COVERLET_NEEDS = (
 )
 
 
-def _cover_csharp(root: Path) -> list[Report]:
+def _cover_csharp(root: Path, failures: list[str] | None = None) -> list[Report]:
     """One `dotnet test` in the root, with coverlet.MTP writing LCOV to target/coverage/csharp.
 
     coverlet.MTP names each file `coverage.<number>.info` and keeps every
@@ -615,7 +677,7 @@ def _cover_csharp(root: Path) -> list[Report]:
     results = root / "target" / "coverage" / "csharp"
     command = ["dotnet", "test", "--coverlet", "--coverlet-output-format", "lcov"]
     code = run_shell([*command, "--results-directory", str(results)], root)
-    reports = _ran("C#", root, code, sorted(results.glob("coverage.*.info")))
+    reports = _ran("C#", root, code, sorted(results.glob("coverage.*.info")), failures)
     if not reports:
         _warn(_COVERLET_NEEDS)
     return reports
@@ -637,14 +699,18 @@ def _clear_reports(root: Path, languages: set[str]) -> None:
         _clean_clojure(root)
 
 
-def collect_coverage(root: Path, files: list[Path]) -> list[Report]:
+def collect_coverage(
+    root: Path, files: list[Path], *, failures: list[str] | None = None
+) -> list[Report]:
     """Run each language's coverage tool and return the reports this run wrote.
 
     Each collector clears its report paths before it runs, so a path that
     exists afterward holds this run's report. Each report's `code` is the exit
     status of the run that wrote it. A failed run is reported: its language
     scores 0% when it wrote nothing, and its report, when it wrote one, comes
-    back with a non-zero `code`, so a caller can refuse it.
+    back with a non-zero `code`, so a caller can refuse it. When `failures` is
+    provided, collector skips, non-zero exits, and missing reports are appended
+    to it.
     """
 
     root = root.resolve()
@@ -652,19 +718,19 @@ def collect_coverage(root: Path, files: list[Path]) -> list[Report]:
     _clear_reports(root, languages)
     reports: list[Report] = []
     if "clojure" in languages:
-        reports += _cover_clojure(root)
+        reports += _cover_clojure(root, failures)
     if "java" in languages:
-        reports += _cover_java(root, files)
+        reports += _cover_java(root, files, failures)
     if "go" in languages:
-        reports += _cover_go(root, files)
+        reports += _cover_go(root, files, failures)
     if "typescript" in languages:
-        reports += _cover_typescript(root, files)
+        reports += _cover_typescript(root, files, failures)
     if "python" in languages:
-        reports += _cover_python(root, files)
+        reports += _cover_python(root, files, failures)
     if "rust" in languages:
-        reports += _cover_rust(root, files)
+        reports += _cover_rust(root, files, failures)
     if "csharp" in languages:
-        reports += _cover_csharp(root)
+        reports += _cover_csharp(root, failures)
     return [report for report in reports if report.path.is_file()]
 
 

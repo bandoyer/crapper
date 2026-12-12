@@ -30,3 +30,6 @@ class Entry:
     crap: float | None
     path: str
     language: str
+    start_line: int = 0
+    end_line: int = 0
+    changed: bool | None = None

@@ -1,7 +1,10 @@
 """Turn source files and coverage into CRAP entries."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
+from crapper.changes import ChangedSelection, classify_file_functions
 from crapper.coverage import CoverageBundle
 from crapper.crap import make_entry, sort_entries
 from crapper.discover import language_of
@@ -36,10 +39,17 @@ def analyze_files(
     files: list[Path],
     project_root: Path,
     bundle: CoverageBundle | None,
+    *,
+    changed_selection: ChangedSelection | None = None,
 ) -> list[Entry]:
     root = project_root.resolve()
     if bundle is not None:
         bundle.bind_sources([_source_path(file.resolve(), root) for file in files], root)
+    changed_by_path = (
+        {item.path.resolve(): item for item in changed_selection.files}
+        if changed_selection is not None
+        else None
+    )
     entries: list[Entry] = []
     for file in files:
         file = file.resolve()
@@ -51,6 +61,25 @@ def analyze_files(
             relative = file.relative_to(root).as_posix()
         except ValueError:
             relative = file.as_posix()
-        for function in functions_in_file(language, source, relative, str(root)):
-            entries.append(make_entry(function, _coverage(bundle, function)))
+        functions = functions_in_file(language, source, relative, str(root))
+        if changed_selection is not None and changed_by_path is not None:
+            changed_file = changed_by_path.get(file)
+            if changed_file is not None:
+                classifications: list[bool | None] = list(
+                    classify_file_functions(
+                        changed_file,
+                        source,
+                        functions,
+                        relative,
+                        root,
+                        changed_selection.repo_root,
+                        changed_selection.base_commit,
+                    )
+                )
+            else:
+                classifications = [True] * len(functions)
+        else:
+            classifications = [None] * len(functions)
+        for function, changed in zip(functions, classifications, strict=True):
+            entries.append(make_entry(function, _coverage(bundle, function), changed=changed))
     return sort_entries(entries)

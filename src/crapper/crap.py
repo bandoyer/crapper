@@ -23,7 +23,9 @@ def round_metric(value: float | None) -> float | None:
     return round(float(value), 4)
 
 
-def make_entry(function: Function, coverage: float | None) -> Entry:
+def make_entry(
+    function: Function, coverage: float | None, changed: bool | None = None
+) -> Entry:
     coverage = round_metric(coverage)
     return Entry(
         name=function.name,
@@ -33,6 +35,9 @@ def make_entry(function: Function, coverage: float | None) -> Entry:
         crap=round_metric(crap_score(function.complexity, coverage)),
         path=function.path,
         language=function.language,
+        start_line=function.start_line,
+        end_line=function.end_line,
+        changed=changed,
     )
 
 
@@ -41,7 +46,7 @@ def sort_entries(entries: list[Entry]) -> list[Entry]:
 
     def key(entry: Entry) -> tuple:
         if entry.crap is None:
-            return (1, -entry.complexity, entry.namespace, entry.name, entry.path)
-        return (0, -entry.crap, entry.namespace, entry.name, entry.path)
+            return (1, -entry.complexity, entry.namespace, entry.name, entry.path, entry.start_line)
+        return (0, -entry.crap, entry.namespace, entry.name, entry.path, entry.start_line)
 
     return sorted(entries, key=key)
