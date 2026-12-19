@@ -1094,6 +1094,62 @@ def test_use_existing_coverage_real_python_two_packages(tmp_path, monkeypatch):
             None,
             id="python-two-pkgs-no-src",
         ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-in-layout-root-and-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "pkg/src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/pkg/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-in-layout-pkg-and-unmatched-root-lcov",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-split-label-and-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "src/core.ts": "export function tick(): number {\n  return 1;\n}\n\nexport function tock(): number {\n  return 2;\n}\n",
+                "target/coverage/typescript/lcov.info": "SF:src/core.ts\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.ts\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-typescript-root-and-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/one/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="mixed-two-pkgs-does-not-merge-ambiguous-outside-lcov",
+        ),
     ],
 )
 def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, files, args, want, cwd_sub):

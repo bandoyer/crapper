@@ -403,3 +403,45 @@ def test_load_bundle_keeps_non_layout_and_non_directory_reports_unrebased(tmp_pa
         "src/c.py": {1: (1, 1)},
         "src/d.py": {1: (1, 1)},
     }
+
+
+def test_lcov_unions_exact_and_reverse_keys_with_branches(tmp_path):
+    """N1: rewritten absolute and as-written relative LCOV keys union lines and BRDA arms, without breaking isolation."""
+
+    root_abs = (tmp_path / "src" / "core.py").resolve().as_posix()
+    lcov = parse_lcov(
+        f"SF:{root_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nBRDA:2,0,0,1\nBRDA:2,0,1,-\nend_of_record\n"
+        "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nBRDA:2,0,0,-\nBRDA:2,0,1,1\nend_of_record\n"
+    )
+    bundle = CoverageBundle(lcov=lcov)
+    bundle.bind_sources(["src/core.py"], tmp_path)
+    tick = function(name="tick", path="src/core.py", language="python", start_line=1, end_line=2)
+    tock = function(name="tock", path="src/core.py", language="python", start_line=5, end_line=6)
+    assert bundle.percent_for(tick) == 100.0
+    assert bundle.percent_for(tock) == 100.0
+
+    # m2: exact <root>/pkg/src/core.py unions with unique reverse suffix src/core.py when bound.
+    pkg_abs = (tmp_path / "pkg" / "src" / "core.py").resolve().as_posix()
+    pkg_lcov = parse_lcov(
+        f"SF:{pkg_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+        "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+    )
+    pkg_tick = function(name="tick", path="pkg/src/core.py", language="python", start_line=1, end_line=2)
+    pkg_tock = function(name="tock", path="pkg/src/core.py", language="python", start_line=5, end_line=6)
+    pkg_bundle = CoverageBundle(lcov=pkg_lcov)
+    pkg_bundle.bind_sources(["pkg/src/core.py"], tmp_path)
+    assert pkg_bundle.percent_for(pkg_tick) == 100.0
+    assert pkg_bundle.percent_for(pkg_tock) == 100.0
+
+    # Two-package isolation: ambiguous src/core.py is not merged when another package also ends with it.
+    two_bundle = CoverageBundle(lcov=pkg_lcov)
+    two_bundle.bind_sources(["pkg/src/core.py", "other/src/core.py"], tmp_path)
+    other_tock = function(name="tock", path="other/src/core.py", language="python", start_line=5, end_line=6)
+    assert two_bundle.percent_for(pkg_tick) == 100.0
+    assert two_bundle.percent_for(pkg_tock) == 0.0
+    assert two_bundle.percent_for(other_tock) is None
+
+    # Unbound bundle: without bind_sources, exact match does not absorb reverse suffix.
+    unbound = CoverageBundle(lcov=pkg_lcov, root=tmp_path)
+    assert unbound.percent_for(pkg_tick) == 100.0
+    assert unbound.percent_for(pkg_tock) == 0.0
