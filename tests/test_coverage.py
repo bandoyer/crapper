@@ -288,3 +288,56 @@ def test_coverlets_numbered_report_is_read_as_lcov(tmp_path):
     for bundle in (load_bundle(tmp_path, [Report(report, tmp_path)]), load_bundle(tmp_path)):
         bundle.bind_sources([tick.path], tmp_path)
         assert bundle.percent_for(tick) == 50.0
+
+
+def test_load_bundle_infers_module_from_crapper_lcov_layout(tmp_path):
+    """#30: on-disk LCOV under target/coverage/<language>/<module>/ resolves relative SF: against <module>."""
+
+    for folder in ("one", "packages/two", "svc"):
+        (tmp_path / folder).mkdir(parents=True)
+    files = {
+        "target/coverage/python/one/lcov.info": (
+            "SF:src/core.py\nDA:1,1\nend_of_record\nSF:/abs/other.py\nDA:2,1\nend_of_record\n"
+        ),
+        "target/coverage/python/packages/two/lcov.info": "SF:src/core.py\nDA:1,0\nend_of_record\n",
+        "target/coverage/python/lcov.info": "SF:src/core.py\nDA:3,1\nend_of_record\n",
+        "target/coverage/csharp/svc/coverage.1001.info": "SF:src/Clock.cs\nDA:4,1\nend_of_record\n",
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    bundle = load_bundle(tmp_path)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        (tmp_path / "one" / "src" / "core.py").resolve().as_posix(): {1: (1, 1)},
+        "/abs/other.py": {2: (1, 1)},
+        (tmp_path / "packages" / "two" / "src" / "core.py").resolve().as_posix(): {1: (0, 1)},
+        (tmp_path / "src" / "core.py").resolve().as_posix(): {3: (1, 1)},
+        (tmp_path / "svc" / "src" / "Clock.cs").resolve().as_posix(): {4: (1, 1)},
+    }
+
+
+def test_load_bundle_keeps_non_layout_and_non_directory_reports_unrebased(tmp_path):
+    """Boundary: outside target/coverage/<language>/, missing dirs, and file collisions keep SF: as written."""
+
+    (tmp_path / "one").mkdir()
+    (tmp_path / "notes").write_text("regular file, not a directory\n", encoding="utf-8")
+    files = {
+        "coverage/one/lcov.info": "SF:src/a.py\nDA:1,1\nend_of_record\n",
+        "target/coverage/lcov.info": "SF:src/b.clj\nDA:1,1\nend_of_record\n",
+        "target/coverage/python/unit/lcov.info": "SF:src/c.py\nDA:1,1\nend_of_record\n",
+        "target/coverage/python/notes/lcov.info": "SF:src/d.py\nDA:1,1\nend_of_record\n",
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    bundle = load_bundle(tmp_path)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        "src/a.py": {1: (1, 1)},
+        "src/b.clj": {1: (1, 1)},
+        "src/c.py": {1: (1, 1)},
+        "src/d.py": {1: (1, 1)},
+    }
