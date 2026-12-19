@@ -12,9 +12,11 @@ several, combine into one.
 does with the ones its collectors wrote, and resolves a relative `SF:` path
 against the module that wrote the report. `load_bundle(root)` reads every
 report in the usual places; for an LCOV report inside crapper's own
-`target/coverage/<language>/<module folder>/` layout where `<module folder>`
-exists as a directory under `root`, it resolves relative `SF:` paths against
-that folder, and leaves `SF:` as written for all other reports.
+`target/coverage/<language>/<module folder>/` layout, it resolves a relative
+`SF:` path against `<root>/<module folder>` when that source file exists there
+(as `<path>` or `src/<path>`), or falls back to `root` when `<module folder>`
+is non-empty and the file exists under `root`, and leaves `SF:` as written
+otherwise.
 """
 
 from __future__ import annotations
@@ -534,12 +536,12 @@ class Report(NamedTuple):
     """A coverage report, the module folder its relative `SF:` paths start from, and its run's status.
 
     `module` is None when a report's origin is unknown (reports outside
-    `target/coverage/<language>/` or under a non-existent folder), so its paths
-    stay as written. `code` is the exit status of the coverage run that wrote
-    the report: 0 when the run succeeded, and for a report found on disk.
-    A failed run can still write a report, such as a Go profile or an LCOV file
-    from tests that failed under coverage, so a non-zero `code` marks coverage
-    that may be missing lines the failed run never reached.
+    `target/coverage/<language>/`), so its paths stay as written. `code` is
+    the exit status of the coverage run that wrote the report: 0 when the run
+    succeeded, and for a report found on disk. A failed run can still write a
+    report, such as a Go profile or an LCOV file from tests that failed under
+    coverage, so a non-zero `code` marks coverage that may be missing lines
+    the failed run never reached.
     """
 
     path: Path
@@ -548,13 +550,16 @@ class Report(NamedTuple):
 
 
 def _module_from_layout(root: Path, path: Path) -> Path | None:
-    """Module folder inferred from `target/coverage/<language>/<module>/<lcov>` when it exists under `root`."""
+    """Candidate module folder inferred from `target/coverage/<language>/<module>/<lcov>`."""
 
     base = root.resolve()
     try:
-        parts = path.resolve().relative_to(base).parts
+        parts = path.relative_to(root).parts
     except ValueError:
-        return None
+        try:
+            parts = path.resolve().relative_to(base).parts
+        except ValueError:
+            return None
     if (
         len(parts) < 4
         or parts[0] != "target"
@@ -563,8 +568,16 @@ def _module_from_layout(root: Path, path: Path) -> Path | None:
         or not re.fullmatch(_LCOV_NAME, parts[-1])
     ):
         return None
-    module = base.joinpath(*parts[3:-1])
-    return module if module.is_dir() else None
+    return base.joinpath(*parts[3:-1])
+
+
+def _existing_source(folder: Path, relative: str) -> Path | None:
+    if not folder.is_dir():
+        return None
+    for candidate in (folder / relative, folder / "src" / relative):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
 
 
 def _reports_on_disk(root: Path) -> list[Report]:
@@ -593,14 +606,24 @@ def report_versions(root: Path) -> set[tuple[Path, int]]:
     return {(path, path.stat().st_mtime_ns) for path in paths if path.is_file()}
 
 
-def _resolve_sources(text: str, module: Path) -> str:
-    """Rewrite each relative `SF:` path as the absolute path under `module`."""
+def _resolve_sources(text: str, module: Path, fallback: Path | None = None) -> str:
+    """Rewrite each relative `SF:` path under `module`.
+
+    When `fallback` is given (on-disk reports), only rewrite when the source
+    file exists under `module` (as `<path>` or `src/<path>`), or under
+    `fallback` when `module != fallback`; otherwise leave `SF:` as written.
+    """
 
     def resolve(match: re.Match) -> str:
         path = normalize_path(match.group(2))
         if Path(path).is_absolute():
             return match.group(0)
-        return match.group(1) + (module / path).resolve().as_posix()
+        if fallback is None:
+            return match.group(1) + (module / path).resolve().as_posix()
+        found = _existing_source(module, path)
+        if found is None and module != fallback:
+            found = _existing_source(fallback, path)
+        return match.group(0) if found is None else match.group(1) + found.as_posix()
 
     return _LCOV_SF.sub(resolve, text)
 
@@ -621,11 +644,11 @@ def _report_texts(reports: list[Report], name: str) -> list[tuple[Report, str]]:
     return texts
 
 
-def _merge_lcov(reports: list[Report]) -> dict[str, FileCoverage]:
+def _merge_lcov(reports: list[Report], fallback: Path | None = None) -> dict[str, FileCoverage]:
     """Every report read as one, so a file named in two reports combines like a repeated record."""
 
     texts = [
-        text if report.module is None else _resolve_sources(text, report.module)
+        text if report.module is None else _resolve_sources(text, report.module, fallback)
         for report, text in _report_texts(reports, _LCOV_NAME)
     ]
     return parse_lcov("\n".join(texts))
@@ -672,6 +695,7 @@ def load_bundle(
 ) -> CoverageBundle:
     """Coverage from `reports`, or from every report on disk when it is None."""
 
+    on_disk = reports is None
     if reports is None:
         reports = _reports_on_disk(root)
     skip = {path for path, _ in previous & report_versions(root)} if previous else set()
@@ -680,7 +704,7 @@ def load_bundle(
     go_profile = _merge_go(reports)
     jacoco = _merge_jacoco(reports)
     return CoverageBundle(
-        lcov=_merge_lcov(reports),
+        lcov=_merge_lcov(reports, root.resolve() if on_disk else None),
         go_profile=go_profile or None,
         jacoco=jacoco or None,
         form_html=_merge_forms(root, skip),

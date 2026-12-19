@@ -1,6 +1,6 @@
 # Score with existing coverage
 
-`crapper --use-existing-coverage` reads the coverage reports already on disk and runs no coverage command. Nothing on disk is deleted. For an LCOV report inside crapper's own layout (`target/coverage/<language>/<module folder>/lcov.info` or `coverage.<number>.info`, where `<language>` is `python`, `typescript`, `rust`, or `csharp` and `<module folder>` exists as a directory under `--root`), relative `SF:` paths resolve against `<module folder>`. Reports outside that layout (such as `coverage/lcov.info` or Clojure's `target/coverage/lcov.info`) or under non-existent label folders keep `SF:` as written.
+`crapper --use-existing-coverage` reads the coverage reports already on disk and runs no coverage command. Nothing on disk is deleted. For an LCOV report inside crapper's own layout (`target/coverage/<language>/<module folder>/lcov.info` or `coverage.<number>.info`, where `<language>` is `python`, `typescript`, `rust`, or `csharp`), a relative `SF:` path resolves against `<root>/<module folder>` when that source file exists there (or falls back to `--root` for split label folders when the file exists at `--root`). Reports outside that layout (such as `coverage/lcov.info` or Clojure's `target/coverage/lcov.info`) or whose source file matches neither keep `SF:` as written.
 
 ## Sub-features
 
