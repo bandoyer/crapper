@@ -45,6 +45,8 @@ project=$($vc project rust-test-macros)      # #[tokio::test], #[rstest], #[test
 project=$($vc project rust-test-modules)     # the crate tree: test-only modules declared with `mod x;` and kept in their own files, plus production modules
 project=$($vc project python-flat)           # demo.py (tick tested, tock not) and extra.py (never imported) at the root, a root test, and a .venv that sees python3's coverage and pytest
 project=$($vc project python-mixed)          # python-flat plus the package gears/ (spin tested)
+project=$($vc project python-two-pkgs)       # two packages one/ and two/, both with src/core.py (left tested, right not), using this checkout's .venv
+project=$($vc project python-split)          # src/core.py (tick and tock), with no unit/ or integration/ dirs, for split relative-SF reports
 project=$($vc project csharp)                # a net10.0 solution: Ticker and Dial in src/Clock, an NUnit test project on coverlet.MTP, test-project folders outside the solution
 project=$($vc project csharp-no-coverlet)    # the same solution, with no coverlet.MTP in its test project
 project=$($vc project languages)             # one function in each of Python, Rust, Go, TypeScript, Java, and C#; no coverage tooling
@@ -83,4 +85,4 @@ This removes only a scratch folder that `$vc project` created (`$TMPDIR/crapper-
 
 ## Helpers
 
-`bin/verify-crapper` subcommands: `doctor`, `project typescript | typescript-failing | typescript-partial | rust | rust-split | rust-untested | rust-workspace | rust-siblings | rust-test-fns | rust-test-macros | rust-test-modules | python-flat | python-mixed | csharp | csharp-no-coverlet | languages | <git repo>`, `stale <project> <report> <source>`, `drive [--path <PATH>] <project> <transcript> [crapper args...]`, `exec <project> <transcript> <command> [args...]`, `cleanup <project>`. Running it with no arguments prints usage.
+`bin/verify-crapper` subcommands: `doctor`, `project typescript | typescript-failing | typescript-partial | rust | rust-split | rust-untested | rust-workspace | rust-siblings | rust-test-fns | rust-test-macros | rust-test-modules | python-flat | python-mixed | python-two-pkgs | python-split | csharp | csharp-no-coverlet | languages | <git repo>`, `stale <project> <report> <source>`, `drive [--path <PATH>] <project> <transcript> [crapper args...]`, `exec <project> <transcript> <command> [args...]`, `cleanup <project>`. Running it with no arguments prints usage.
