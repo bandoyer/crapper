@@ -1150,6 +1150,60 @@ def test_use_existing_coverage_real_python_two_packages(tmp_path, monkeypatch):
             None,
             id="mixed-two-pkgs-does-not-merge-ambiguous-outside-lcov",
         ),
+        pytest.param(
+            {
+                "index.ts": "export function tick(): number {\n  return 1;\n}\n",
+                "src/index.ts": "export function tock(): number {\n  return 2;\n}\n",
+                "coverage/lcov.info": (
+                    "SF:index.ts\nDA:1,1\nDA:2,1\nend_of_record\n"
+                    "SF:src/index.ts\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+            },
+            [],
+            {"tick": 100.0, "tock": 0.0},
+            None,
+            id="r1-typescript-src-twin-outside-layout",
+        ),
+        pytest.param(
+            {
+                "index.ts": "export function tick(): number {\n  return 1;\n}\n",
+                "src/index.ts": "export function tock(): number {\n  return 2;\n}\n",
+                "target/coverage/typescript/lcov.info": (
+                    "SF:index.ts\nDA:1,1\nDA:2,1\nend_of_record\n"
+                    "SF:src/index.ts\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+            },
+            [],
+            {"tick": 100.0, "tock": 0.0},
+            None,
+            id="r1-typescript-src-twin-in-layout",
+        ),
+        pytest.param(
+            {
+                "pkg/core.py": "def tick():\n    return 1\n",
+                "pkg/src/core.py": "def tock():\n    return 2\n",
+                "target/coverage/python/pkg/lcov.info": (
+                    "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n"
+                    "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+            },
+            [],
+            {"tick": 100.0, "tock": 0.0},
+            None,
+            id="r1-python-pkg-src-twin-in-layout",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def root_fn():\n    return 1\n",
+                "one/src/core.py": "def tock():\n    return 2\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/one/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            ["one"],
+            {"tock": 0.0},
+            None,
+            id="r2-filtered-subpkg-does-not-merge-outside-root-lcov",
+        ),
     ],
 )
 def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, files, args, want, cwd_sub):
@@ -1166,6 +1220,23 @@ def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, 
     for relative, text in files.items():
         if relative.endswith(".info"):
             assert (tmp_path / relative).read_text(encoding="utf-8") == text
+
+
+def test_use_existing_coverage_keeps_src_twin_isolated_for_absolute_sf(tmp_path):
+    """R1: core.py and src/core.py with distinct absolute SF: paths stay isolated."""
+
+    _write(tmp_path, "core.py", "def left():\n    return 1\n")
+    _write(tmp_path, "src/core.py", "def right():\n    return 2\n")
+    root_abs = (tmp_path / "core.py").resolve().as_posix()
+    src_abs = (tmp_path / "src" / "core.py").resolve().as_posix()
+    _write(
+        tmp_path,
+        "target/coverage/python/lcov.info",
+        f"SF:{root_abs}\nDA:1,1\nDA:2,1\nend_of_record\nSF:{src_abs}\nDA:1,0\nDA:2,0\nend_of_record\n",
+    )
+
+    assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
 
 
 def test_use_existing_coverage_handles_symlinked_target_dir(tmp_path):
