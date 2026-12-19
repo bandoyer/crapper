@@ -291,13 +291,23 @@ def test_coverlets_numbered_report_is_read_as_lcov(tmp_path):
 
 
 def test_load_bundle_infers_module_from_crapper_lcov_layout(tmp_path):
-    """#30: on-disk LCOV under target/coverage/<language>/<module>/ resolves relative SF: against <module>."""
+    """#30: on-disk LCOV under target/coverage/<language>/<module>/ resolves relative SF: when source exists."""
 
-    for folder in ("one", "packages/two", "svc"):
-        (tmp_path / folder).mkdir(parents=True)
+    for source in (
+        "one/src/core.py",
+        "packages/two/src/core.py",
+        "src/core.py",
+        "svc/src/Clock.cs",
+    ):
+        path = tmp_path / source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
     files = {
         "target/coverage/python/one/lcov.info": (
-            "SF:src/core.py\nDA:1,1\nend_of_record\nSF:/abs/other.py\nDA:2,1\nend_of_record\n"
+            "SF:src/core.py\nDA:1,1\nend_of_record\n"
+            "SF:core.py\nDA:5,1\nend_of_record\n"
+            "SF:/abs/other.py\nDA:2,1\nend_of_record\n"
+            "SF:src/missing.py\nDA:6,1\nend_of_record\n"
         ),
         "target/coverage/python/packages/two/lcov.info": "SF:src/core.py\nDA:1,0\nend_of_record\n",
         "target/coverage/python/lcov.info": "SF:src/core.py\nDA:3,1\nend_of_record\n",
@@ -310,11 +320,63 @@ def test_load_bundle_infers_module_from_crapper_lcov_layout(tmp_path):
 
     bundle = load_bundle(tmp_path)
     assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
-        (tmp_path / "one" / "src" / "core.py").resolve().as_posix(): {1: (1, 1)},
+        (tmp_path / "one" / "src" / "core.py").resolve().as_posix(): {1: (1, 1), 5: (1, 1)},
         "/abs/other.py": {2: (1, 1)},
+        "src/missing.py": {6: (1, 1)},
         (tmp_path / "packages" / "two" / "src" / "core.py").resolve().as_posix(): {1: (0, 1)},
         (tmp_path / "src" / "core.py").resolve().as_posix(): {3: (1, 1)},
         (tmp_path / "svc" / "src" / "Clock.cs").resolve().as_posix(): {4: (1, 1)},
+    }
+
+
+def test_load_bundle_falls_back_to_root_for_split_labels_and_keeps_unmatched_as_written(tmp_path):
+    """F1/F3/F4: split labels (existing or not) fall back to root when source exists; unmatched root SF stays as written."""
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "core.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "src").mkdir(parents=True)
+    (tmp_path / "pkg" / "src" / "sub.py").write_text("", encoding="utf-8")
+    files = {
+        "target/coverage/python/lcov.info": (
+            "SF:src/core.py\nDA:1,1\nend_of_record\nSF:src/sub.py\nDA:2,1\nend_of_record\n"
+        ),
+        "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:3,1\nend_of_record\n",
+        "target/coverage/python/tests/lcov.info": "SF:core.py\nDA:4,1\nend_of_record\n",
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    bundle = load_bundle(tmp_path)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        (tmp_path / "src" / "core.py").resolve().as_posix(): {1: (1, 1), 3: (1, 1), 4: (1, 1)},
+        "src/sub.py": {2: (1, 1)},
+    }
+
+
+def test_load_bundle_handles_symlinked_target_directory(tmp_path):
+    """F2: a symlinked target/ directory still matches target/coverage/<language>/<module>/ logically."""
+
+    project = tmp_path / "project"
+    output = tmp_path / "output"
+    for pkg in ("one", "two"):
+        (project / pkg / "src").mkdir(parents=True)
+        (project / pkg / "src" / "core.py").write_text("", encoding="utf-8")
+        (output / "coverage" / "python" / pkg).mkdir(parents=True)
+    (project / "target").symlink_to(output)
+    (output / "coverage" / "python" / "one" / "lcov.info").write_text(
+        "SF:src/core.py\nDA:1,1\nend_of_record\n", encoding="utf-8"
+    )
+    (output / "coverage" / "python" / "two" / "lcov.info").write_text(
+        "SF:src/core.py\nDA:1,0\nend_of_record\n", encoding="utf-8"
+    )
+
+    bundle = load_bundle(project)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        (project / "one" / "src" / "core.py").resolve().as_posix(): {1: (1, 1)},
+        (project / "two" / "src" / "core.py").resolve().as_posix(): {1: (0, 1)},
     }
 
 

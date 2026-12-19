@@ -1036,6 +1036,64 @@ def test_use_existing_coverage_real_python_two_packages(tmp_path, monkeypatch):
             None,
             id="control-outside-layout-unrebased",
         ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-root-and-split",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "unit/placeholder.txt": "existing unit dir\n",
+                "integration/placeholder.txt": "existing integration dir\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/integration/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="existing-dirs-unit-integration-split",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "tests/placeholder.txt": "existing tests dir\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/tests/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="existing-dir-tests-split",
+        ),
+        pytest.param(
+            {
+                "pkg/src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="root-report-single-subpkg",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/one/lcov.info": "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/two/lcov.info": "SF:core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="python-two-pkgs-no-src",
+        ),
     ],
 )
 def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, files, args, want, cwd_sub):
@@ -1052,6 +1110,21 @@ def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, 
     for relative, text in files.items():
         if relative.endswith(".info"):
             assert (tmp_path / relative).read_text(encoding="utf-8") == text
+
+
+def test_use_existing_coverage_handles_symlinked_target_dir(tmp_path):
+    """F2: symlinked target/ directory still infers module folders under --use-existing-coverage."""
+
+    project = tmp_path / "project"
+    output = tmp_path / "output"
+    _write(project, "one/src/core.py", "def left():\n    return 1\n")
+    _write(project, "two/src/core.py", "def right():\n    return 2\n")
+    _write(output, "coverage/python/one/lcov.info", "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n")
+    _write(output, "coverage/python/two/lcov.info", "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n")
+    (project / "target").symlink_to(output)
+
+    assert run(["--root", str(project), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(project) == {"left": 100.0, "right": 0.0}
 
 
 def test_use_existing_coverage_keeps_absolute_sf_untouched(tmp_path):
