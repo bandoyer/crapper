@@ -67,6 +67,13 @@ class FileCoverage(dict):
         arms[(block, branch)] = arms.get((block, branch), False) or taken
         self.branches[line] = (sum(arms.values()), len(arms))
 
+    def merge(self, other: dict[int, tuple[int, int]]) -> None:
+        for line, (covered, _total) in other.items():
+            self.add_line(line, covered > 0)
+        for line, arms in getattr(other, "_arms", {}).items():
+            for (block, branch), taken in arms.items():
+                self.add_branch(line, block, branch, taken)
+
 
 def normalize_path(path: str) -> str:
     text = unquote(path).replace("\\", "/")
@@ -95,12 +102,13 @@ def _key_items(keys: list[str]) -> list[tuple[str, str]]:
     return [(key, normalize_path(key)) for key in keys]
 
 
-def _exact_key(items: list[tuple[str, str]], candidates: list[str]) -> str | None:
+def _exact_keys(items: list[tuple[str, str]], candidates: list[str]) -> list[str]:
+    found: list[str] = []
     for candidate in candidates:
         for original, norm in items:
-            if norm == candidate:
-                return original
-    return None
+            if norm == candidate and original not in found:
+                found.append(original)
+    return found
 
 
 def _nonempty_parts(candidates: list[str]) -> list[tuple[str, list[str]]]:
@@ -165,6 +173,19 @@ def _reverse_key(
     return None
 
 
+def _fallback_key(
+    items: list[tuple[str, str]],
+    parts_of: list[tuple[str, list[str]]],
+    source_parts: list[tuple[str, ...]],
+) -> str | None:
+    forward = _forward_matches(items, parts_of, source_parts)
+    if len(forward) == 1:
+        return forward[0]
+    if forward:
+        return None
+    return _reverse_key(items, parts_of, source_parts)
+
+
 def _select_key(
     keys: list[str],
     source_path: str,
@@ -181,16 +202,33 @@ def _select_key(
 
     items = _key_items(keys)
     candidates = _candidates(source_path, root)
-    exact = _exact_key(items, candidates)
-    if exact is not None:
-        return exact
+    exact = _exact_keys(items, candidates)
+    if exact:
+        return exact[0]
+    return _fallback_key(items, _nonempty_parts(candidates), source_parts)
+
+
+def _select_lcov_keys(
+    keys: list[str],
+    source_path: str,
+    source_parts: list[tuple[str, ...]],
+    root: Path | None,
+) -> list[str]:
+    """All unambiguous LCOV keys for one source file (exact candidates plus any unique reverse suffix)."""
+
+    items = _key_items(keys)
+    candidates = _candidates(source_path, root)
+    exact = _exact_keys(items, candidates)
     parts_of = _nonempty_parts(candidates)
-    forward = _forward_matches(items, parts_of, source_parts)
-    if len(forward) == 1:
-        return forward[0]
-    if forward:
-        return None
-    return _reverse_key(items, parts_of, source_parts)
+    if exact:
+        if source_parts:
+            remaining = [(original, norm) for original, norm in items if original not in exact]
+            reverse = _reverse_key(remaining, parts_of, source_parts)
+            if reverse is not None:
+                exact.append(reverse)
+        return exact
+    found = _fallback_key(items, parts_of, source_parts)
+    return [found] if found is not None else []
 
 
 def _longer_source_owns(
@@ -509,7 +547,17 @@ class CoverageBundle:
         return _lookup(self.form_html, path, self.source_parts, self.root)
 
     def _lcov_lines(self, path: str) -> dict[int, tuple[int, int]] | None:
-        return _lookup(self.lcov, path, self.source_parts, self.root)
+        if not self.lcov:
+            return None
+        keys = _select_lcov_keys(list(self.lcov), path, self.source_parts, self.root)
+        if not keys:
+            return None
+        if len(keys) == 1:
+            return self.lcov[keys[0]]
+        combined = FileCoverage()
+        for key in keys:
+            combined.merge(self.lcov[key])
+        return combined
 
 
 def _lookup(
@@ -552,14 +600,10 @@ class Report(NamedTuple):
 def _module_from_layout(root: Path, path: Path) -> Path | None:
     """Candidate module folder inferred from `target/coverage/<language>/<module>/<lcov>`."""
 
-    base = root.resolve()
     try:
         parts = path.relative_to(root).parts
     except ValueError:
-        try:
-            parts = path.resolve().relative_to(base).parts
-        except ValueError:
-            return None
+        return None
     if (
         len(parts) < 4
         or parts[0] != "target"
@@ -568,7 +612,7 @@ def _module_from_layout(root: Path, path: Path) -> Path | None:
         or not re.fullmatch(_LCOV_NAME, parts[-1])
     ):
         return None
-    return base.joinpath(*parts[3:-1])
+    return root.resolve().joinpath(*parts[3:-1])
 
 
 def _existing_source(folder: Path, relative: str) -> Path | None:
