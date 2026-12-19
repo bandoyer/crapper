@@ -11,7 +11,10 @@ several, combine into one.
 `load_bundle(root, reports)` reads only the given reports, as a default run
 does with the ones its collectors wrote, and resolves a relative `SF:` path
 against the module that wrote the report. `load_bundle(root)` reads every
-report in the usual places, with `SF:` as written.
+report in the usual places; for an LCOV report inside crapper's own
+`target/coverage/<language>/<module folder>/` layout where `<module folder>`
+exists as a directory under `root`, it resolves relative `SF:` paths against
+that folder, and leaves `SF:` as written for all other reports.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ _LCOV_BRDA = re.compile(r"BRDA:(\d+),([^,]*),([^,]*),(-|\d+)")
 _DOCTYPE = re.compile(r"<!DOCTYPE[^>]*>", re.IGNORECASE)
 _LCOV_SF = re.compile(r"^(\s*SF:)(.*?)\s*$", re.MULTILINE)
 _LCOV_NAME = r"lcov\.info|coverage\.\d+\.info"
+LCOV_LANGUAGES = frozenset({"typescript", "python", "rust", "csharp"})
 
 
 class FileCoverage(dict):
@@ -529,9 +533,10 @@ def _read(path: Path) -> str | None:
 class Report(NamedTuple):
     """A coverage report, the module folder its relative `SF:` paths start from, and its run's status.
 
-    `module` is None for a report found on disk, whose origin is unknown; its
-    paths stay as written. `code` is the exit status of the coverage run that
-    wrote the report: 0 when the run succeeded, and for a report found on disk.
+    `module` is None when a report's origin is unknown (reports outside
+    `target/coverage/<language>/` or under a non-existent folder), so its paths
+    stay as written. `code` is the exit status of the coverage run that wrote
+    the report: 0 when the run succeeded, and for a report found on disk.
     A failed run can still write a report, such as a Go profile or an LCOV file
     from tests that failed under coverage, so a non-zero `code` marks coverage
     that may be missing lines the failed run never reached.
@@ -540,6 +545,26 @@ class Report(NamedTuple):
     path: Path
     module: Path | None = None
     code: int = 0
+
+
+def _module_from_layout(root: Path, path: Path) -> Path | None:
+    """Module folder inferred from `target/coverage/<language>/<module>/<lcov>` when it exists under `root`."""
+
+    base = root.resolve()
+    try:
+        parts = path.resolve().relative_to(base).parts
+    except ValueError:
+        return None
+    if (
+        len(parts) < 4
+        or parts[0] != "target"
+        or parts[1] != "coverage"
+        or parts[2] not in LCOV_LANGUAGES
+        or not re.fullmatch(_LCOV_NAME, parts[-1])
+    ):
+        return None
+    module = base.joinpath(*parts[3:-1])
+    return module if module.is_dir() else None
 
 
 def _reports_on_disk(root: Path) -> list[Report]:
@@ -558,7 +583,7 @@ def _reports_on_disk(root: Path) -> list[Report]:
     paths.append(root / "target" / "site" / "jacoco" / "jacoco.xml")
     paths.extend(root.glob("*/target/site/jacoco/jacoco.xml"))
     paths.extend(root.glob("*/*/target/site/jacoco/jacoco.xml"))
-    return [Report(path) for path in paths]
+    return [Report(path, _module_from_layout(root, path)) for path in paths]
 
 
 def report_versions(root: Path) -> set[tuple[Path, int]]:
