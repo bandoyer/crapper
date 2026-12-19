@@ -208,26 +208,35 @@ def _select_key(
     return _fallback_key(items, _nonempty_parts(candidates), source_parts)
 
 
+def _is_root_file(root: Path | None, key: str) -> bool:
+    if root is None:
+        return False
+    norm = normalize_path(key)
+    return bool(norm) and not Path(norm).is_absolute() and (root / norm).is_file()
+
+
 def _select_lcov_keys(
     keys: list[str],
     source_path: str,
     source_parts: list[tuple[str, ...]],
     root: Path | None,
 ) -> list[str]:
-    """All unambiguous LCOV keys for one source file (exact candidates plus any unique reverse suffix)."""
+    """All unambiguous LCOV keys for one source file (direct matches plus any unique reverse suffix)."""
 
     items = _key_items(keys)
-    candidates = _candidates(source_path, root)
-    exact = _exact_keys(items, candidates)
-    parts_of = _nonempty_parts(candidates)
+    direct, stripped = _candidate_groups(source_path, root)
+    exact = _exact_keys(items, direct)
     if exact:
         if source_parts:
             remaining = [(original, norm) for original, norm in items if original not in exact]
-            reverse = _reverse_key(remaining, parts_of, source_parts)
-            if reverse is not None:
+            reverse = _reverse_key(remaining, _nonempty_parts(direct), source_parts)
+            if reverse is not None and not _is_root_file(root, reverse):
                 exact.append(reverse)
         return exact
-    found = _fallback_key(items, parts_of, source_parts)
+    exact = _exact_keys(items, stripped)
+    if exact:
+        return exact
+    found = _fallback_key(items, _nonempty_parts(direct + stripped), source_parts)
     return [found] if found is not None else []
 
 
@@ -255,22 +264,28 @@ def _another_source_ends_with(
     return False
 
 
-def _candidates(source_path: str, root: Path | None) -> list[str]:
-    """Paths a report may use for the source: as given, absolute under `root`, and without `src/`.
+def _candidate_groups(source_path: str, root: Path | None) -> tuple[list[str], list[str]]:
+    """Direct candidates (`relative`, `absolute`) and `src/`-stripped fallback candidates.
 
     With no root there is no absolute candidate: the current folder is never one.
     """
 
     relative = normalize_path(source_path)
     absolute = normalize_path((root / source_path).resolve().as_posix()) if source_path and root else ""
+    direct = list(dict.fromkeys(value for value in (relative, absolute) if value))
     no_src = re.sub(r"^src/", "", relative)
     absolute_no_src = re.sub(r"/src/", "/", absolute)
-    values = [relative, absolute, no_src, absolute_no_src]
-    found: list[str] = []
-    for value in values:
-        if value and value not in found:
-            found.append(value)
-    return found
+    stripped = list(
+        dict.fromkeys(value for value in (no_src, absolute_no_src) if value and value not in direct)
+    )
+    return direct, stripped
+
+
+def _candidates(source_path: str, root: Path | None) -> list[str]:
+    """Paths a report may use for the source: as given, absolute under `root`, and without `src/`."""
+
+    direct, stripped = _candidate_groups(source_path, root)
+    return direct + stripped
 
 
 def coverage_percent(covered: int, total: int) -> float:
