@@ -559,3 +559,33 @@ def test_lcov_unions_src_stripped_and_slash_src_root_without_self_collision(tmp_
     right = function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)
     assert no_root.percent_for(left) == 100.0
     assert no_root.percent_for(right) == 0.0
+
+
+def test_lcov_stripped_alias_ignores_symlink_and_twin_alias_keeps_reverse_union(tmp_path):
+    """G5-1 & T1: synthetic no_src alias is lexical, and sibling twin alias does not block reverse union."""
+
+    # G5-1: symlink core.py -> other.py does not make src/core.py inherit other.py's record.
+    (tmp_path / "other.py").write_text("", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "core.py").write_text("", encoding="utf-8")
+    (tmp_path / "core.py").symlink_to("other.py")
+    other_abs = (tmp_path / "other.py").resolve().as_posix()
+    sym_bundle = CoverageBundle(lcov=parse_lcov(f"SF:{other_abs}\nDA:1,1\nDA:2,1\nend_of_record\n"))
+    sym_bundle.bind_sources(["other.py", "src/core.py"], tmp_path)
+    assert sym_bundle.percent_for(function(name="left", path="other.py", language="python", start_line=1, end_line=2)) == 100.0
+    assert sym_bundle.percent_for(function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)) is None
+
+    # T1: sibling one/pkg/src/core.py's stripped alias does not block one/pkg/core.py's reverse union.
+    pkg_abs = (tmp_path / "one" / "pkg" / "core.py").resolve().as_posix()
+    twin_abs = (tmp_path / "one" / "pkg" / "src" / "core.py").resolve().as_posix()
+    t1_bundle = CoverageBundle(
+        lcov=parse_lcov(
+            f"SF:{pkg_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+            f"SF:{twin_abs}\nDA:1,0\nDA:2,0\nend_of_record\n"
+            "SF:pkg/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+        )
+    )
+    t1_bundle.bind_sources(["one/pkg/core.py", "one/pkg/src/core.py"], tmp_path)
+    assert t1_bundle.percent_for(function(name="tick", path="one/pkg/core.py", language="python", start_line=1, end_line=2)) == 100.0
+    assert t1_bundle.percent_for(function(name="tock", path="one/pkg/core.py", language="python", start_line=5, end_line=6)) == 100.0
+    assert t1_bundle.percent_for(function(name="other", path="one/pkg/src/core.py", language="python", start_line=1, end_line=2)) == 0.0

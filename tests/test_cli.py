@@ -1237,6 +1237,21 @@ def test_use_existing_coverage_real_python_two_packages(tmp_path, monkeypatch):
             None,
             id="g1-typescript-root-src-stripped-mixed",
         ),
+        pytest.param(
+            {
+                "one/pkg/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "one/pkg/src/core.py": "def other():\n    return 3\n",
+                "target/coverage/python/one/lcov.info": (
+                    "SF:pkg/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+                    "SF:pkg/src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+                "target/coverage/python/unit/lcov.info": "SF:pkg/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0, "other": 0.0},
+            None,
+            id="t1-sibling-src-twin-keeps-reverse-union",
+        ),
     ],
 )
 def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, files, args, want, cwd_sub):
@@ -1290,6 +1305,23 @@ def test_use_existing_coverage_unions_under_slash_src_root(tmp_path):
 
     assert run(["--root", str(project), "--use-existing-coverage"]) == 0
     assert _snapshot_scores(project) == {"tick": 100.0, "tock": 100.0}
+
+
+def test_use_existing_coverage_does_not_follow_symlink_for_stripped_alias(tmp_path):
+    """G5-1: symlink core.py -> other.py must not credit other.py's coverage to src/core.py."""
+
+    _write(tmp_path, "other.py", "def left():\n    return 1\n")
+    _write(tmp_path, "src/core.py", "def right():\n    return 2\n")
+    (tmp_path / "core.py").symlink_to("other.py")
+    other_abs = (tmp_path / "other.py").resolve().as_posix()
+    _write(
+        tmp_path,
+        "target/coverage/python/lcov.info",
+        f"SF:{other_abs}\nDA:1,1\nDA:2,1\nend_of_record\n",
+    )
+
+    assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
 
 
 def test_use_existing_coverage_handles_symlinked_target_dir(tmp_path):
