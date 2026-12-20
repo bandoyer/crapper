@@ -852,3 +852,518 @@ def test_main_exits_with_the_status(monkeypatch):
         assert exc.code == 4
     else:
         raise AssertionError("main did not exit")
+
+
+def test_use_existing_coverage_real_python_two_packages(tmp_path, monkeypatch):
+    """#30: default run writes two relative-SF reports; --use-existing-coverage keeps both scores and files."""
+
+    from crapper import runners
+
+    project = {
+        "one/pyproject.toml": "[tool.pytest.ini_options]\npythonpath = ['src']\n",
+        "one/src/core.py": "def left():\n    return 1\n",
+        "one/tests/test_core.py": "from core import left\n\ndef test_left():\n    assert left() == 1\n",
+        "two/pyproject.toml": "[tool.pytest.ini_options]\npythonpath = ['src']\n",
+        "two/src/core.py": "def right():\n    return 2\n",
+        "two/tests/test_core.py": "def test_noop():\n    assert True\n",
+    }
+    for relative, text in project.items():
+        _write(tmp_path, relative, text)
+    for pkg in ("one", "two"):
+        wrapper = tmp_path / pkg / ".venv" / "bin" / "python"
+        _write(tmp_path, f"{pkg}/.venv/bin/python", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        wrapper.chmod(0o755)
+    _use_real_coverage(monkeypatch, runners.run_shell, shutil.which)
+    monkeypatch.chdir(tmp_path)
+
+    assert run(["--root", str(tmp_path)]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
+    r1 = tmp_path / "target" / "coverage" / "python" / "one" / "lcov.info"
+    r2 = tmp_path / "target" / "coverage" / "python" / "two" / "lcov.info"
+    t1 = r1.read_text(encoding="utf-8")
+    t2 = r2.read_text(encoding="utf-8")
+    assert "SF:src/core.py" in t1 and "SF:src/core.py" in t2
+
+    assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
+    assert r1.read_text(encoding="utf-8") == t1
+    assert r2.read_text(encoding="utf-8") == t2
+
+
+@pytest.mark.parametrize(
+    ("files", "args", "want", "cwd_sub"),
+    [
+        pytest.param(
+            {
+                "packages/one/src/core.py": "def left():\n    return 1\n",
+                "packages/two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/packages/one/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/packages/two/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="python-nested-pkgs",
+        ),
+        pytest.param(
+            {
+                "a/b/src/core.py": "def left():\n    return 1\n",
+                "a__b/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/a/b/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+                "target/coverage/python/a__b/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+            },
+            [],
+            {"left": 0.0, "right": 100.0},
+            None,
+            id="python-lookalike-folders",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def root_fn():\n    return 1\n",
+                "one/src/core.py": "def sub_fn():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+                "target/coverage/python/one/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+            },
+            [],
+            {"root_fn": 0.0, "sub_fn": 100.0},
+            None,
+            id="python-root-and-subpkg",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def root_fn():\n    return 1\n",
+                "one/src/core.py": "def sub_fn():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+            },
+            ["one"],
+            {"sub_fn": 0.0},
+            None,
+            id="python-root-filtered-subpkg",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/one/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/two/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            "two",
+            id="python-root-flag-from-subdir",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/one/lcov.info": "SF:./src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/two/lcov.info": "SF:src\\core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="python-sf-forms",
+        ),
+        pytest.param(
+            {
+                "packages/one/src/clock.ts": "export function left(): number {\n  return 1\n}\n",
+                "packages/two/src/clock.ts": "export function right(): number {\n  return 2\n}\n",
+                "target/coverage/typescript/packages/one/lcov.info": "SF:src/clock.ts\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/typescript/packages/two/lcov.info": "SF:src/clock.ts\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="typescript-two-pkgs",
+        ),
+        pytest.param(
+            {
+                "one/src/lib.rs": "pub fn left() -> i32 {\n    1\n}\n",
+                "two/src/lib.rs": "pub fn right() -> i32 {\n    2\n}\n",
+                "target/coverage/rust/one/lcov.info": "SF:src/lib.rs\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n",
+                "target/coverage/rust/two/lcov.info": "SF:src/lib.rs\nDA:1,0\nDA:2,0\nDA:3,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="rust-two-crates",
+        ),
+        pytest.param(
+            {
+                "one/src/Clock.cs": "namespace One;\nclass Clock {\n  int Left() {\n    return 1;\n  }\n}\n",
+                "two/src/Clock.cs": "namespace Two;\nclass Clock {\n  int Right() {\n    return 2;\n  }\n}\n",
+                "target/coverage/csharp/one/coverage.1001.info": "SF:src/Clock.cs\nDA:3,1\nDA:4,1\nend_of_record\n",
+                "target/coverage/csharp/two/coverage.1002.info": "SF:src/Clock.cs\nDA:3,0\nDA:4,0\nend_of_record\n",
+            },
+            [],
+            {"Left": 100.0, "Right": 0.0},
+            None,
+            id="csharp-two-projects",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/integration/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="control-split-nonexistent-dirs",
+        ),
+        pytest.param(
+            {
+                "sub/placeholder.txt": "exists so sub/ is a real dir\n",
+                "src/clock.ts": "export function tick(): number {\n  return 1\n}\n",
+                "coverage/sub/lcov.info": "SF:src/clock.ts\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "src/demo/core.clj": "(ns demo.core)\n\n(defn choose [x]\n  (if x 1 0))\n",
+                "target/coverage/lcov.info": "SF:src/demo/core.clj\nDA:3,1\nDA:4,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "choose": 100.0},
+            None,
+            id="control-outside-layout",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "coverage/one/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "coverage/two/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 0.0, "right": 0.0},
+            None,
+            id="control-outside-layout-unrebased",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-root-and-split",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "unit/placeholder.txt": "existing unit dir\n",
+                "integration/placeholder.txt": "existing integration dir\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/integration/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="existing-dirs-unit-integration-split",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "tests/placeholder.txt": "existing tests dir\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/tests/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="existing-dir-tests-split",
+        ),
+        pytest.param(
+            {
+                "pkg/src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="root-report-single-subpkg",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/one/lcov.info": "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/two/lcov.info": "SF:core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="python-two-pkgs-no-src",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-in-layout-root-and-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "pkg/src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/pkg/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "target/coverage/python/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-in-layout-pkg-and-unmatched-root-lcov",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-split-label-and-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "src/core.ts": "export function tick(): number {\n  return 1;\n}\n\nexport function tock(): number {\n  return 2;\n}\n",
+                "target/coverage/typescript/lcov.info": "SF:src/core.ts\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.ts\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="mixed-typescript-root-and-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "one/src/core.py": "def left():\n    return 1\n",
+                "two/src/core.py": "def right():\n    return 2\n",
+                "target/coverage/python/one/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+            },
+            [],
+            {"left": 100.0, "right": 0.0},
+            None,
+            id="mixed-two-pkgs-does-not-merge-ambiguous-outside-lcov",
+        ),
+        pytest.param(
+            {
+                "index.ts": "export function tick(): number {\n  return 1;\n}\n",
+                "src/index.ts": "export function tock(): number {\n  return 2;\n}\n",
+                "coverage/lcov.info": (
+                    "SF:index.ts\nDA:1,1\nDA:2,1\nend_of_record\n"
+                    "SF:src/index.ts\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+            },
+            [],
+            {"tick": 100.0, "tock": 0.0},
+            None,
+            id="r1-typescript-src-twin-outside-layout",
+        ),
+        pytest.param(
+            {
+                "index.ts": "export function tick(): number {\n  return 1;\n}\n",
+                "src/index.ts": "export function tock(): number {\n  return 2;\n}\n",
+                "target/coverage/typescript/lcov.info": (
+                    "SF:index.ts\nDA:1,1\nDA:2,1\nend_of_record\n"
+                    "SF:src/index.ts\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+            },
+            [],
+            {"tick": 100.0, "tock": 0.0},
+            None,
+            id="r1-typescript-src-twin-in-layout",
+        ),
+        pytest.param(
+            {
+                "pkg/core.py": "def tick():\n    return 1\n",
+                "pkg/src/core.py": "def tock():\n    return 2\n",
+                "target/coverage/python/pkg/lcov.info": (
+                    "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n"
+                    "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+            },
+            [],
+            {"tick": 100.0, "tock": 0.0},
+            None,
+            id="r1-python-pkg-src-twin-in-layout",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def root_fn():\n    return 1\n",
+                "one/src/core.py": "def tock():\n    return 2\n",
+                "coverage/lcov.info": "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n",
+                "target/coverage/python/one/lcov.info": "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+            },
+            ["one"],
+            {"tock": 0.0},
+            None,
+            id="r2-filtered-subpkg-does-not-merge-outside-root-lcov",
+        ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="g1-python-root-src-stripped-mixed",
+        ),
+        pytest.param(
+            {
+                "pkg/src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/pkg/lcov.info": "SF:core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="g1-python-pkg-src-stripped-mixed",
+        ),
+        pytest.param(
+            {
+                "src/core.ts": "export function tick(): number {\n  return 1;\n}\n\nexport function tock(): number {\n  return 2;\n}\n",
+                "target/coverage/typescript/lcov.info": "SF:core.ts\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:core.ts\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="g1-typescript-root-src-stripped-mixed",
+        ),
+        pytest.param(
+            {
+                "one/pkg/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "one/pkg/src/core.py": "def other():\n    return 3\n",
+                "target/coverage/python/one/lcov.info": (
+                    "SF:pkg/core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+                    "SF:pkg/src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n"
+                ),
+                "target/coverage/python/unit/lcov.info": "SF:pkg/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0, "other": 0.0},
+            None,
+            id="t1-sibling-src-twin-keeps-reverse-union",
+        ),
+    ],
+)
+def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, files, args, want, cwd_sub):
+    for relative, text in files.items():
+        _write(tmp_path, relative, text)
+    if cwd_sub is not None:
+        monkeypatch.chdir(tmp_path / cwd_sub)
+        root_arg = ".."
+    else:
+        root_arg = str(tmp_path)
+
+    assert run(["--root", root_arg, "--use-existing-coverage", *args]) == 0
+    assert _snapshot_scores(tmp_path) == want
+    for relative, text in files.items():
+        if relative.endswith(".info"):
+            assert (tmp_path / relative).read_text(encoding="utf-8") == text
+
+
+def test_use_existing_coverage_keeps_src_twin_isolated_for_absolute_sf(tmp_path):
+    """R1: core.py and src/core.py with distinct absolute SF: paths stay isolated."""
+
+    _write(tmp_path, "core.py", "def left():\n    return 1\n")
+    _write(tmp_path, "src/core.py", "def right():\n    return 2\n")
+    root_abs = (tmp_path / "core.py").resolve().as_posix()
+    src_abs = (tmp_path / "src" / "core.py").resolve().as_posix()
+    _write(
+        tmp_path,
+        "target/coverage/python/lcov.info",
+        f"SF:{root_abs}\nDA:1,1\nDA:2,1\nend_of_record\nSF:{src_abs}\nDA:1,0\nDA:2,0\nend_of_record\n",
+    )
+
+    assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
+
+
+def test_use_existing_coverage_unions_under_slash_src_root(tmp_path):
+    """S1: a checkout root path containing /src/ still unions flat sub-package + unmatched root reports."""
+
+    project = tmp_path / "src" / "proj"
+    _write(project, "pkg/core.py", "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n")
+    _write(
+        project,
+        "target/coverage/python/pkg/lcov.info",
+        "SF:core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+    )
+    _write(
+        project,
+        "target/coverage/python/lcov.info",
+        "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+    )
+
+    assert run(["--root", str(project), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(project) == {"tick": 100.0, "tock": 100.0}
+
+
+def test_use_existing_coverage_does_not_follow_symlink_for_stripped_alias(tmp_path):
+    """G5-1: symlink core.py -> other.py must not credit other.py's coverage to src/core.py."""
+
+    _write(tmp_path, "other.py", "def left():\n    return 1\n")
+    _write(tmp_path, "src/core.py", "def right():\n    return 2\n")
+    (tmp_path / "core.py").symlink_to("other.py")
+    other_abs = (tmp_path / "other.py").resolve().as_posix()
+    _write(
+        tmp_path,
+        "target/coverage/python/lcov.info",
+        f"SF:{other_abs}\nDA:1,1\nDA:2,1\nend_of_record\n",
+    )
+
+    assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
+
+
+def test_use_existing_coverage_handles_symlinked_target_dir(tmp_path):
+    """F2: symlinked target/ directory still infers module folders under --use-existing-coverage."""
+
+    project = tmp_path / "project"
+    output = tmp_path / "output"
+    _write(project, "one/src/core.py", "def left():\n    return 1\n")
+    _write(project, "two/src/core.py", "def right():\n    return 2\n")
+    _write(output, "coverage/python/one/lcov.info", "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n")
+    _write(output, "coverage/python/two/lcov.info", "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n")
+    (project / "target").symlink_to(output)
+
+    assert run(["--root", str(project), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(project) == {"left": 100.0, "right": 0.0}
+
+
+def test_use_existing_coverage_keeps_absolute_sf_untouched(tmp_path):
+    _write(tmp_path, "one/src/core.py", "def left():\n    return 1\n")
+    _write(tmp_path, "two/src/core.py", "def right():\n    return 2\n")
+    two_abs = (tmp_path / "two" / "src" / "core.py").resolve().as_posix()
+    _write(
+        tmp_path,
+        "target/coverage/python/one/lcov.info",
+        f"SF:{two_abs}\nDA:1,1\nDA:2,1\nend_of_record\n",
+    )
+
+    assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 0.0, "right": 100.0}
+
+
+def test_coverage_command_infers_module_from_layout(tmp_path, monkeypatch):
+    from crapper import runners
+
+    _write(tmp_path, "one/src/core.py", "def left():\n    return 1\n")
+    _write(tmp_path, "two/src/core.py", "def right():\n    return 2\n")
+    _use_real_coverage(monkeypatch, runners.run_shell, shutil.which)
+    cmd = (
+        "mkdir -p target/coverage/python/one target/coverage/python/two && "
+        "printf 'SF:src/core.py\\nDA:1,1\\nDA:2,1\\nend_of_record\\n' > target/coverage/python/one/lcov.info && "
+        "printf 'SF:src/core.py\\nDA:1,0\\nDA:2,0\\nend_of_record\\n' > target/coverage/python/two/lcov.info"
+    )
+
+    assert run(["--root", str(tmp_path), "--coverage-command", cmd]) == 0
+    assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}

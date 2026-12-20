@@ -288,3 +288,304 @@ def test_coverlets_numbered_report_is_read_as_lcov(tmp_path):
     for bundle in (load_bundle(tmp_path, [Report(report, tmp_path)]), load_bundle(tmp_path)):
         bundle.bind_sources([tick.path], tmp_path)
         assert bundle.percent_for(tick) == 50.0
+
+
+def test_load_bundle_infers_module_from_crapper_lcov_layout(tmp_path):
+    """#30: on-disk LCOV under target/coverage/<language>/<module>/ resolves relative SF: when source exists."""
+
+    for source in (
+        "one/src/core.py",
+        "packages/two/src/core.py",
+        "src/core.py",
+        "svc/src/Clock.cs",
+    ):
+        path = tmp_path / source
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+    files = {
+        "target/coverage/python/one/lcov.info": (
+            "SF:src/core.py\nDA:1,1\nend_of_record\n"
+            "SF:core.py\nDA:5,1\nend_of_record\n"
+            "SF:/abs/other.py\nDA:2,1\nend_of_record\n"
+            "SF:src/missing.py\nDA:6,1\nend_of_record\n"
+        ),
+        "target/coverage/python/packages/two/lcov.info": "SF:src/core.py\nDA:1,0\nend_of_record\n",
+        "target/coverage/python/lcov.info": "SF:src/core.py\nDA:3,1\nend_of_record\n",
+        "target/coverage/csharp/svc/coverage.1001.info": "SF:src/Clock.cs\nDA:4,1\nend_of_record\n",
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    bundle = load_bundle(tmp_path)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        (tmp_path / "one" / "src" / "core.py").resolve().as_posix(): {1: (1, 1), 5: (1, 1)},
+        "/abs/other.py": {2: (1, 1)},
+        "src/missing.py": {6: (1, 1)},
+        (tmp_path / "packages" / "two" / "src" / "core.py").resolve().as_posix(): {1: (0, 1)},
+        (tmp_path / "src" / "core.py").resolve().as_posix(): {3: (1, 1)},
+        (tmp_path / "svc" / "src" / "Clock.cs").resolve().as_posix(): {4: (1, 1)},
+    }
+
+
+def test_load_bundle_falls_back_to_root_for_split_labels_and_keeps_unmatched_as_written(tmp_path):
+    """F1/F3/F4: split labels (existing or not) fall back to root when source exists; unmatched root SF stays as written."""
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "core.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pkg" / "src").mkdir(parents=True)
+    (tmp_path / "pkg" / "src" / "sub.py").write_text("", encoding="utf-8")
+    files = {
+        "target/coverage/python/lcov.info": (
+            "SF:src/core.py\nDA:1,1\nend_of_record\nSF:src/sub.py\nDA:2,1\nend_of_record\n"
+        ),
+        "target/coverage/python/unit/lcov.info": "SF:src/core.py\nDA:3,1\nend_of_record\n",
+        "target/coverage/python/tests/lcov.info": "SF:core.py\nDA:4,1\nend_of_record\n",
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    bundle = load_bundle(tmp_path)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        (tmp_path / "src" / "core.py").resolve().as_posix(): {1: (1, 1), 3: (1, 1), 4: (1, 1)},
+        "src/sub.py": {2: (1, 1)},
+    }
+
+
+def test_load_bundle_handles_symlinked_target_directory(tmp_path):
+    """F2: a symlinked target/ directory still matches target/coverage/<language>/<module>/ logically."""
+
+    project = tmp_path / "project"
+    output = tmp_path / "output"
+    for pkg in ("one", "two"):
+        (project / pkg / "src").mkdir(parents=True)
+        (project / pkg / "src" / "core.py").write_text("", encoding="utf-8")
+        (output / "coverage" / "python" / pkg).mkdir(parents=True)
+    (project / "target").symlink_to(output)
+    (output / "coverage" / "python" / "one" / "lcov.info").write_text(
+        "SF:src/core.py\nDA:1,1\nend_of_record\n", encoding="utf-8"
+    )
+    (output / "coverage" / "python" / "two" / "lcov.info").write_text(
+        "SF:src/core.py\nDA:1,0\nend_of_record\n", encoding="utf-8"
+    )
+
+    bundle = load_bundle(project)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        (project / "one" / "src" / "core.py").resolve().as_posix(): {1: (1, 1)},
+        (project / "two" / "src" / "core.py").resolve().as_posix(): {1: (0, 1)},
+    }
+
+
+def test_load_bundle_keeps_non_layout_and_non_directory_reports_unrebased(tmp_path):
+    """Boundary: outside target/coverage/<language>/, missing dirs, and file collisions keep SF: as written."""
+
+    (tmp_path / "one").mkdir()
+    (tmp_path / "notes").write_text("regular file, not a directory\n", encoding="utf-8")
+    files = {
+        "coverage/one/lcov.info": "SF:src/a.py\nDA:1,1\nend_of_record\n",
+        "target/coverage/lcov.info": "SF:src/b.clj\nDA:1,1\nend_of_record\n",
+        "target/coverage/python/unit/lcov.info": "SF:src/c.py\nDA:1,1\nend_of_record\n",
+        "target/coverage/python/notes/lcov.info": "SF:src/d.py\nDA:1,1\nend_of_record\n",
+    }
+    for relative, text in files.items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    bundle = load_bundle(tmp_path)
+    assert {key: dict(lines) for key, lines in bundle.lcov.items()} == {
+        "src/a.py": {1: (1, 1)},
+        "src/b.clj": {1: (1, 1)},
+        "src/c.py": {1: (1, 1)},
+        "src/d.py": {1: (1, 1)},
+    }
+
+
+def test_lcov_unions_exact_and_reverse_keys_with_branches(tmp_path):
+    """N1: rewritten absolute and as-written relative LCOV keys union lines and BRDA arms, without breaking isolation."""
+
+    root_abs = (tmp_path / "src" / "core.py").resolve().as_posix()
+    lcov = parse_lcov(
+        f"SF:{root_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nBRDA:2,0,0,1\nBRDA:2,0,1,-\nend_of_record\n"
+        "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nBRDA:2,0,0,-\nBRDA:2,0,1,1\nend_of_record\n"
+    )
+    bundle = CoverageBundle(lcov=lcov)
+    bundle.bind_sources(["src/core.py"], tmp_path)
+    tick = function(name="tick", path="src/core.py", language="python", start_line=1, end_line=2)
+    tock = function(name="tock", path="src/core.py", language="python", start_line=5, end_line=6)
+    assert bundle.percent_for(tick) == 100.0
+    assert bundle.percent_for(tock) == 100.0
+
+    # m2: exact <root>/pkg/src/core.py unions with unique reverse suffix src/core.py when bound.
+    pkg_abs = (tmp_path / "pkg" / "src" / "core.py").resolve().as_posix()
+    pkg_lcov = parse_lcov(
+        f"SF:{pkg_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+        "SF:src/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+    )
+    pkg_tick = function(name="tick", path="pkg/src/core.py", language="python", start_line=1, end_line=2)
+    pkg_tock = function(name="tock", path="pkg/src/core.py", language="python", start_line=5, end_line=6)
+    pkg_bundle = CoverageBundle(lcov=pkg_lcov)
+    pkg_bundle.bind_sources(["pkg/src/core.py"], tmp_path)
+    assert pkg_bundle.percent_for(pkg_tick) == 100.0
+    assert pkg_bundle.percent_for(pkg_tock) == 100.0
+
+    # Two-package isolation: ambiguous src/core.py is not merged when another package also ends with it.
+    two_bundle = CoverageBundle(lcov=pkg_lcov)
+    two_bundle.bind_sources(["pkg/src/core.py", "other/src/core.py"], tmp_path)
+    other_tock = function(name="tock", path="other/src/core.py", language="python", start_line=5, end_line=6)
+    assert two_bundle.percent_for(pkg_tick) == 100.0
+    assert two_bundle.percent_for(pkg_tock) == 0.0
+    assert two_bundle.percent_for(other_tock) is None
+
+    # Unbound bundle: without bind_sources, exact match does not absorb reverse suffix.
+    unbound = CoverageBundle(lcov=pkg_lcov, root=tmp_path)
+    assert unbound.percent_for(pkg_tick) == 100.0
+    assert unbound.percent_for(pkg_tock) == 0.0
+
+
+def test_lcov_does_not_leak_no_src_twin_or_root_file_reverse_suffix(tmp_path):
+    """R1 & R2: direct exact matches do not union no_src twins, and reverse suffix skips existing root files."""
+
+    # R1: root core.py (covered) + src/core.py (uncovered) with both relative and absolute keys.
+    root_twin_abs = (tmp_path / "core.py").resolve().as_posix()
+    src_twin_abs = (tmp_path / "src" / "core.py").resolve().as_posix()
+    for lcov_text in (
+        "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\nSF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n",
+        f"SF:{root_twin_abs}\nDA:1,1\nDA:2,1\nend_of_record\nSF:{src_twin_abs}\nDA:1,0\nDA:2,0\nend_of_record\n",
+    ):
+        bundle = CoverageBundle(lcov=parse_lcov(lcov_text))
+        bundle.bind_sources(["core.py", "src/core.py"], tmp_path)
+        left = function(name="left", path="core.py", language="python", start_line=1, end_line=2)
+        right = function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)
+        assert bundle.percent_for(left) == 100.0
+        assert bundle.percent_for(right) == 0.0
+
+    # R1 in a package: pkg/core.py (covered) + pkg/src/core.py (uncovered).
+    pkg_twin_abs = (tmp_path / "pkg" / "core.py").resolve().as_posix()
+    pkg_src_abs = (tmp_path / "pkg" / "src" / "core.py").resolve().as_posix()
+    pkg_bundle = CoverageBundle(
+        lcov=parse_lcov(
+            f"SF:{pkg_twin_abs}\nDA:1,1\nDA:2,1\nend_of_record\n"
+            f"SF:{pkg_src_abs}\nDA:1,0\nDA:2,0\nend_of_record\n"
+        )
+    )
+    pkg_bundle.bind_sources(["pkg/core.py", "pkg/src/core.py"], tmp_path)
+    pkg_left = function(name="left", path="pkg/core.py", language="python", start_line=1, end_line=2)
+    pkg_right = function(name="right", path="pkg/src/core.py", language="python", start_line=1, end_line=2)
+    assert pkg_bundle.percent_for(pkg_left) == 100.0
+    assert pkg_bundle.percent_for(pkg_right) == 0.0
+
+    # Fallback still works when only the src/-stripped key exists.
+    stripped_only = CoverageBundle(lcov=parse_lcov("SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n"))
+    stripped_only.bind_sources(["src/core.py"], tmp_path)
+    only_src = function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)
+    assert stripped_only.percent_for(only_src) == 100.0
+
+    # R2: filtered to one/src/core.py; outside-layout SF:src/core.py names an existing root file, so skip union.
+    (tmp_path / "src").mkdir(parents=True)
+    (tmp_path / "src" / "core.py").write_text("def root_fn():\n    return 1\n", encoding="utf-8")
+    (tmp_path / "one" / "src").mkdir(parents=True)
+    (tmp_path / "one" / "src" / "core.py").write_text("def tock():\n    return 2\n", encoding="utf-8")
+    one_abs = (tmp_path / "one" / "src" / "core.py").resolve().as_posix()
+    filtered_bundle = CoverageBundle(
+        lcov=parse_lcov(
+            f"SF:{one_abs}\nDA:1,0\nDA:2,0\nend_of_record\n"
+            "SF:src/core.py\nDA:1,1\nDA:2,1\nend_of_record\n"
+        )
+    )
+    filtered_bundle.bind_sources(["one/src/core.py"], tmp_path)
+    one_tock = function(name="tock", path="one/src/core.py", language="python", start_line=1, end_line=2)
+    assert filtered_bundle.percent_for(one_tock) == 0.0
+
+
+def test_lcov_unions_src_stripped_and_slash_src_root_without_self_collision(tmp_path):
+    """S1 & G1: own stripped aliases do not block reverse-suffix union, and /src/ in root is never stripped."""
+
+    # S1: checkout root path contains /src/ with a flat sub-package.
+    proj = tmp_path / "src" / "proj"
+    pkg_abs = (proj / "pkg" / "core.py").resolve().as_posix()
+    s1_lcov = parse_lcov(
+        f"SF:{pkg_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+        "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+    )
+    s1_bundle = CoverageBundle(lcov=s1_lcov)
+    s1_bundle.bind_sources(["pkg/core.py"], proj)
+    s1_tick = function(name="tick", path="pkg/core.py", language="python", start_line=1, end_line=2)
+    s1_tock = function(name="tock", path="pkg/core.py", language="python", start_line=5, end_line=6)
+    assert s1_bundle.percent_for(s1_tick) == 100.0
+    assert s1_bundle.percent_for(s1_tock) == 100.0
+
+    # G1 (c1 & c2): mixed rewritten absolute + outside-layout src/-stripped SF:core.py union.
+    for rel_path in ("src/core.py", "pkg/src/core.py"):
+        file_abs = (tmp_path / rel_path).resolve().as_posix()
+        g1_lcov = parse_lcov(
+            f"SF:{file_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+            "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+        )
+        g1_bundle = CoverageBundle(lcov=g1_lcov)
+        g1_bundle.bind_sources([rel_path], tmp_path)
+        tick = function(name="tick", path=rel_path, language="python", start_line=1, end_line=2)
+        tock = function(name="tock", path=rel_path, language="python", start_line=5, end_line=6)
+        assert g1_bundle.percent_for(tick) == 100.0
+        assert g1_bundle.percent_for(tock) == 100.0
+
+    # Two-package isolation: ambiguous SF:core.py is not absorbed when another source ends with core.py.
+    pkg_src_abs = (tmp_path / "pkg" / "src" / "core.py").resolve().as_posix()
+    ambiguous = CoverageBundle(
+        lcov=parse_lcov(
+            f"SF:{pkg_src_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+            "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+        )
+    )
+    ambiguous.bind_sources(["pkg/src/core.py", "other/src/core.py"], tmp_path)
+    pkg_tick = function(name="tick", path="pkg/src/core.py", language="python", start_line=1, end_line=2)
+    pkg_tock = function(name="tock", path="pkg/src/core.py", language="python", start_line=5, end_line=6)
+    assert ambiguous.percent_for(pkg_tick) == 100.0
+    assert ambiguous.percent_for(pkg_tock) == 0.0
+
+    # R1 with root=None: distinct bound core.py still prevents SF:core.py from leaking into src/core.py.
+    no_root = CoverageBundle(
+        lcov=parse_lcov(
+            "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n"
+            "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n"
+        )
+    )
+    no_root.bind_sources(["core.py", "src/core.py"], None)
+    left = function(name="left", path="core.py", language="python", start_line=1, end_line=2)
+    right = function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)
+    assert no_root.percent_for(left) == 100.0
+    assert no_root.percent_for(right) == 0.0
+
+
+def test_lcov_stripped_alias_ignores_symlink_and_twin_alias_keeps_reverse_union(tmp_path):
+    """G5-1 & T1: synthetic no_src alias is lexical, and sibling twin alias does not block reverse union."""
+
+    # G5-1: symlink core.py -> other.py does not make src/core.py inherit other.py's record.
+    (tmp_path / "other.py").write_text("", encoding="utf-8")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "core.py").write_text("", encoding="utf-8")
+    (tmp_path / "core.py").symlink_to("other.py")
+    other_abs = (tmp_path / "other.py").resolve().as_posix()
+    sym_bundle = CoverageBundle(lcov=parse_lcov(f"SF:{other_abs}\nDA:1,1\nDA:2,1\nend_of_record\n"))
+    sym_bundle.bind_sources(["other.py", "src/core.py"], tmp_path)
+    assert sym_bundle.percent_for(function(name="left", path="other.py", language="python", start_line=1, end_line=2)) == 100.0
+    assert sym_bundle.percent_for(function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)) is None
+
+    # T1: sibling one/pkg/src/core.py's stripped alias does not block one/pkg/core.py's reverse union.
+    pkg_abs = (tmp_path / "one" / "pkg" / "core.py").resolve().as_posix()
+    twin_abs = (tmp_path / "one" / "pkg" / "src" / "core.py").resolve().as_posix()
+    t1_bundle = CoverageBundle(
+        lcov=parse_lcov(
+            f"SF:{pkg_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+            f"SF:{twin_abs}\nDA:1,0\nDA:2,0\nend_of_record\n"
+            "SF:pkg/core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+        )
+    )
+    t1_bundle.bind_sources(["one/pkg/core.py", "one/pkg/src/core.py"], tmp_path)
+    assert t1_bundle.percent_for(function(name="tick", path="one/pkg/core.py", language="python", start_line=1, end_line=2)) == 100.0
+    assert t1_bundle.percent_for(function(name="tock", path="one/pkg/core.py", language="python", start_line=5, end_line=6)) == 100.0
+    assert t1_bundle.percent_for(function(name="other", path="one/pkg/src/core.py", language="python", start_line=1, end_line=2)) == 0.0

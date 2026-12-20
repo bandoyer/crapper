@@ -17,7 +17,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
-from crapper.coverage import Report
+from crapper.coverage import LCOV_LANGUAGES, Report
 from crapper.discover import is_test_file, language_of
 
 _REDIRECT_STDOUT: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -125,7 +125,7 @@ def _clean_dir(path: Path) -> None:
         shutil.rmtree(path)
 
 
-_COVERAGE_DIRS = {"typescript", "rust", "go", "python", "csharp"}
+_COVERAGE_DIRS = LCOV_LANGUAGES | {"go"}
 
 
 def _outside_language_dirs(coverage: Path, path: Path) -> bool:
@@ -670,7 +670,7 @@ def _clear_reports(root: Path, languages: set[str]) -> None:
     report behind to be read as this run's coverage.
     """
 
-    for language in languages & {"typescript", "python", "rust", "csharp"}:
+    for language in languages & LCOV_LANGUAGES:
         _clean_dir(root / "target" / "coverage" / language)
     if "typescript" in languages:
         _remove_lcov(root)

@@ -18,7 +18,7 @@ scratch_root() {
 usage() {
   cat <<USAGE
 usage: verify-crapper doctor
-       verify-crapper project typescript | typescript-failing | typescript-partial | rust | rust-split | rust-untested | rust-workspace | rust-siblings | rust-test-fns | rust-test-macros | rust-test-modules | python-flat | python-mixed | csharp | csharp-no-coverlet | languages | <git repo>
+       verify-crapper project typescript | typescript-failing | typescript-partial | rust | rust-split | rust-untested | rust-workspace | rust-siblings | rust-test-fns | rust-test-macros | rust-test-modules | python-flat | python-mixed | python-two-pkgs | python-split | csharp | csharp-no-coverlet | languages | <git repo>
        verify-crapper stale <project> <report path> <source path>
        verify-crapper drive [--path <PATH>] <project> <transcript> [crapper args...]
        verify-crapper exec <project> <transcript> <command> [args...]
@@ -376,6 +376,37 @@ write_python() {
   commit_fixture "$project"
 }
 
+# python-two-pkgs: two Python packages (`one/` and `two/`) that both hold
+# src/core.py (`left` tested in `one/`, `right` untested in `two/`). Each
+# package's .venv delegates to this checkout's .venv so coverage.py and pytest
+# run offline inside the sandbox.
+write_python_two_pkgs() {
+  local project=$1 pkg
+  mkdir -p "$project/one/src" "$project/one/tests" "$project/two/src" "$project/two/tests"
+  printf '[tool.pytest.ini_options]\npythonpath = ["src"]\n' >"$project/one/pyproject.toml"
+  printf 'def left():\n    return 1\n' >"$project/one/src/core.py"
+  printf 'from core import left\n\n\ndef test_left():\n    assert left() == 1\n' >"$project/one/tests/test_core.py"
+  printf '[tool.pytest.ini_options]\npythonpath = ["src"]\n' >"$project/two/pyproject.toml"
+  printf 'def right():\n    return 2\n' >"$project/two/src/core.py"
+  printf 'def test_noop():\n    assert True\n' >"$project/two/tests/test_core.py"
+  for pkg in one two; do
+    mkdir -p "$project/$pkg/.venv/bin"
+    printf '#!/bin/sh\nexec %q "$@"\n' "$repo/.venv/bin/python" >"$project/$pkg/.venv/bin/python"
+    chmod +x "$project/$pkg/.venv/bin/python"
+  done
+  commit_fixture "$project"
+}
+
+# python-split: one Python source file `src/core.py` (`tick` on lines 1-2,
+# `tock` on lines 5-6) with no `unit/` or `integration/` directories, for
+# verifying split reports under non-existent label folders.
+write_python_split() {
+  local project=$1
+  mkdir -p "$project/src"
+  printf 'def tick():\n    return 1\n\n\ndef tock():\n    return 2\n' >"$project/src/core.py"
+  commit_fixture "$project"
+}
+
 # languages: one function in each tree-sitter language (Python, Rust, Go,
 # TypeScript, Java, C#), so a run parses each grammar crapper takes from the language pack.
 write_languages() {
@@ -702,6 +733,8 @@ case "${1:-}" in
       rust-test-modules) write_modules "$scratch/project" ;;
       python-flat) write_python "$scratch/project" no ;;
       python-mixed) write_python "$scratch/project" yes ;;
+      python-two-pkgs) write_python_two_pkgs "$scratch/project" ;;
+      python-split) write_python_split "$scratch/project" ;;
       csharp) write_csharp "$scratch/project" yes ;;
       csharp-no-coverlet) write_csharp "$scratch/project" no ;;
       languages) write_languages "$scratch/project" ;;

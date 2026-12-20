@@ -11,7 +11,12 @@ several, combine into one.
 `load_bundle(root, reports)` reads only the given reports, as a default run
 does with the ones its collectors wrote, and resolves a relative `SF:` path
 against the module that wrote the report. `load_bundle(root)` reads every
-report in the usual places, with `SF:` as written.
+report in the usual places; for an LCOV report inside crapper's own
+`target/coverage/<language>/<module folder>/` layout, it resolves a relative
+`SF:` path against `<root>/<module folder>` when that source file exists there
+(as `<path>` or `src/<path>`), or falls back to `root` when `<module folder>`
+is non-empty and the file exists under `root`, and leaves `SF:` as written
+otherwise.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ _LCOV_BRDA = re.compile(r"BRDA:(\d+),([^,]*),([^,]*),(-|\d+)")
 _DOCTYPE = re.compile(r"<!DOCTYPE[^>]*>", re.IGNORECASE)
 _LCOV_SF = re.compile(r"^(\s*SF:)(.*?)\s*$", re.MULTILINE)
 _LCOV_NAME = r"lcov\.info|coverage\.\d+\.info"
+LCOV_LANGUAGES = frozenset({"typescript", "python", "rust", "csharp"})
 
 
 class FileCoverage(dict):
@@ -60,6 +66,13 @@ class FileCoverage(dict):
         arms = self._arms.setdefault(line, {})
         arms[(block, branch)] = arms.get((block, branch), False) or taken
         self.branches[line] = (sum(arms.values()), len(arms))
+
+    def merge(self, other: dict[int, tuple[int, int]]) -> None:
+        for line, (covered, _total) in other.items():
+            self.add_line(line, covered > 0)
+        for line, arms in getattr(other, "_arms", {}).items():
+            for (block, branch), taken in arms.items():
+                self.add_branch(line, block, branch, taken)
 
 
 def normalize_path(path: str) -> str:
@@ -89,12 +102,13 @@ def _key_items(keys: list[str]) -> list[tuple[str, str]]:
     return [(key, normalize_path(key)) for key in keys]
 
 
-def _exact_key(items: list[tuple[str, str]], candidates: list[str]) -> str | None:
+def _exact_keys(items: list[tuple[str, str]], candidates: list[str]) -> list[str]:
+    found: list[str] = []
     for candidate in candidates:
         for original, norm in items:
-            if norm == candidate:
-                return original
-    return None
+            if norm == candidate and original not in found:
+                found.append(original)
+    return found
 
 
 def _nonempty_parts(candidates: list[str]) -> list[tuple[str, list[str]]]:
@@ -159,6 +173,19 @@ def _reverse_key(
     return None
 
 
+def _fallback_key(
+    items: list[tuple[str, str]],
+    parts_of: list[tuple[str, list[str]]],
+    source_parts: list[tuple[str, ...]],
+) -> str | None:
+    forward = _forward_matches(items, parts_of, source_parts)
+    if len(forward) == 1:
+        return forward[0]
+    if forward:
+        return None
+    return _reverse_key(items, parts_of, source_parts)
+
+
 def _select_key(
     keys: list[str],
     source_path: str,
@@ -175,16 +202,47 @@ def _select_key(
 
     items = _key_items(keys)
     candidates = _candidates(source_path, root)
-    exact = _exact_key(items, candidates)
-    if exact is not None:
+    exact = _exact_keys(items, candidates)
+    if exact:
+        return exact[0]
+    return _fallback_key(items, _nonempty_parts(candidates), source_parts)
+
+
+def _is_root_file(root: Path | None, key: str) -> bool:
+    if root is None:
+        return False
+    norm = normalize_path(key)
+    return bool(norm) and not Path(norm).is_absolute() and (root / norm).is_file()
+
+
+def _select_lcov_keys(
+    keys: list[str],
+    source_path: str,
+    source_parts: list[tuple[str, ...]],
+    root: Path | None,
+    other_source_parts: list[tuple[str, ...]] | None = None,
+) -> list[str]:
+    """All unambiguous LCOV keys for one source file (direct matches plus any unique reverse suffix)."""
+
+    items = _key_items(keys)
+    direct, stripped = _candidate_groups(source_path, root)
+    exact = _exact_keys(items, direct)
+    if exact:
+        if source_parts:
+            remaining = [(original, norm) for original, norm in items if original not in exact]
+            reverse = _reverse_key(
+                remaining,
+                _nonempty_parts(direct),
+                source_parts if other_source_parts is None else other_source_parts,
+            )
+            if reverse is not None and not _is_root_file(root, reverse):
+                exact.append(reverse)
         return exact
-    parts_of = _nonempty_parts(candidates)
-    forward = _forward_matches(items, parts_of, source_parts)
-    if len(forward) == 1:
-        return forward[0]
-    if forward:
-        return None
-    return _reverse_key(items, parts_of, source_parts)
+    exact = _exact_keys(items, stripped)
+    if exact:
+        return exact
+    found = _fallback_key(items, _nonempty_parts(direct + stripped), source_parts)
+    return [found] if found is not None else []
 
 
 def _longer_source_owns(
@@ -211,22 +269,33 @@ def _another_source_ends_with(
     return False
 
 
-def _candidates(source_path: str, root: Path | None) -> list[str]:
-    """Paths a report may use for the source: as given, absolute under `root`, and without `src/`.
+def _candidate_groups(source_path: str, root: Path | None) -> tuple[list[str], list[str]]:
+    """Direct candidates (`relative`, `absolute`) and `src/`-stripped fallback candidates.
 
     With no root there is no absolute candidate: the current folder is never one.
     """
 
     relative = normalize_path(source_path)
     absolute = normalize_path((root / source_path).resolve().as_posix()) if source_path and root else ""
+    direct = list(dict.fromkeys(value for value in (relative, absolute) if value))
     no_src = re.sub(r"^src/", "", relative)
-    absolute_no_src = re.sub(r"/src/", "/", absolute)
-    values = [relative, absolute, no_src, absolute_no_src]
-    found: list[str] = []
-    for value in values:
-        if value and value not in found:
-            found.append(value)
-    return found
+    rel_no_src = re.sub(r"(^|/)src/", r"\1", relative)
+    absolute_no_src = (
+        normalize_path((root.resolve() / rel_no_src).as_posix())
+        if root and rel_no_src and rel_no_src != relative
+        else ""
+    )
+    stripped = list(
+        dict.fromkeys(value for value in (no_src, absolute_no_src) if value and value not in direct)
+    )
+    return direct, stripped
+
+
+def _candidates(source_path: str, root: Path | None) -> list[str]:
+    """Paths a report may use for the source: as given, absolute under `root`, and without `src/`."""
+
+    direct, stripped = _candidate_groups(source_path, root)
+    return direct + stripped
 
 
 def coverage_percent(covered: int, total: int) -> float:
@@ -446,6 +515,7 @@ class CoverageBundle:
     jacoco: dict[str, list[JacocoMethod]] | None = None
     form_html: dict[str, dict[int, tuple[int, int]]] = field(default_factory=dict)
     source_parts: list[tuple[str, ...]] = field(default_factory=list)
+    _source_parts_by_path: dict[str, list[tuple[str, ...]]] = field(default_factory=dict)
     root: Path | None = None
 
     def has_data(self) -> bool:
@@ -461,13 +531,20 @@ class CoverageBundle:
         self.root = root
         found: list[tuple[str, ...]] = []
         seen: set[tuple[str, ...]] = set()
+        by_path: dict[str, list[tuple[str, ...]]] = {}
         for source in paths:
+            entry = by_path.setdefault(normalize_path(source), [])
             for candidate in _candidates(source, root):
                 parts = tuple(_segments(candidate))
-                if parts and parts not in seen:
+                if not parts:
+                    continue
+                if parts not in entry:
+                    entry.append(parts)
+                if parts not in seen:
                     seen.add(parts)
                     found.append(parts)
         self.source_parts = found
+        self._source_parts_by_path = by_path
 
     def percent_for(self, function: Function) -> float | None:
         if function.language == "java":
@@ -502,8 +579,28 @@ class CoverageBundle:
     def _html_lines(self, path: str) -> dict[int, tuple[int, int]] | None:
         return _lookup(self.form_html, path, self.source_parts, self.root)
 
+    def _other_source_parts(self, path: str) -> list[tuple[str, ...]]:
+        norm = normalize_path(path)
+        return [
+            parts
+            for source, entries in self._source_parts_by_path.items()
+            if source != norm
+            for parts in entries
+        ]
+
     def _lcov_lines(self, path: str) -> dict[int, tuple[int, int]] | None:
-        return _lookup(self.lcov, path, self.source_parts, self.root)
+        if not self.lcov:
+            return None
+        other_parts = self._other_source_parts(path) if self._source_parts_by_path else None
+        keys = _select_lcov_keys(list(self.lcov), path, self.source_parts, self.root, other_parts)
+        if not keys:
+            return None
+        if len(keys) == 1:
+            return self.lcov[keys[0]]
+        combined = FileCoverage()
+        for key in keys:
+            combined.merge(self.lcov[key])
+        return combined
 
 
 def _lookup(
@@ -529,17 +626,45 @@ def _read(path: Path) -> str | None:
 class Report(NamedTuple):
     """A coverage report, the module folder its relative `SF:` paths start from, and its run's status.
 
-    `module` is None for a report found on disk, whose origin is unknown; its
-    paths stay as written. `code` is the exit status of the coverage run that
-    wrote the report: 0 when the run succeeded, and for a report found on disk.
-    A failed run can still write a report, such as a Go profile or an LCOV file
-    from tests that failed under coverage, so a non-zero `code` marks coverage
-    that may be missing lines the failed run never reached.
+    `module` is None when a report's origin is unknown (reports outside
+    `target/coverage/<language>/`), so its paths stay as written. `code` is
+    the exit status of the coverage run that wrote the report: 0 when the run
+    succeeded, and for a report found on disk. A failed run can still write a
+    report, such as a Go profile or an LCOV file from tests that failed under
+    coverage, so a non-zero `code` marks coverage that may be missing lines
+    the failed run never reached.
     """
 
     path: Path
     module: Path | None = None
     code: int = 0
+
+
+def _module_from_layout(root: Path, path: Path) -> Path | None:
+    """Candidate module folder inferred from `target/coverage/<language>/<module>/<lcov>`."""
+
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return None
+    if (
+        len(parts) < 4
+        or parts[0] != "target"
+        or parts[1] != "coverage"
+        or parts[2] not in LCOV_LANGUAGES
+        or not re.fullmatch(_LCOV_NAME, parts[-1])
+    ):
+        return None
+    return root.resolve().joinpath(*parts[3:-1])
+
+
+def _existing_source(folder: Path, relative: str) -> Path | None:
+    if not folder.is_dir():
+        return None
+    for candidate in (folder / relative, folder / "src" / relative):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
 
 
 def _reports_on_disk(root: Path) -> list[Report]:
@@ -558,7 +683,7 @@ def _reports_on_disk(root: Path) -> list[Report]:
     paths.append(root / "target" / "site" / "jacoco" / "jacoco.xml")
     paths.extend(root.glob("*/target/site/jacoco/jacoco.xml"))
     paths.extend(root.glob("*/*/target/site/jacoco/jacoco.xml"))
-    return [Report(path) for path in paths]
+    return [Report(path, _module_from_layout(root, path)) for path in paths]
 
 
 def report_versions(root: Path) -> set[tuple[Path, int]]:
@@ -568,14 +693,24 @@ def report_versions(root: Path) -> set[tuple[Path, int]]:
     return {(path, path.stat().st_mtime_ns) for path in paths if path.is_file()}
 
 
-def _resolve_sources(text: str, module: Path) -> str:
-    """Rewrite each relative `SF:` path as the absolute path under `module`."""
+def _resolve_sources(text: str, module: Path, fallback: Path | None = None) -> str:
+    """Rewrite each relative `SF:` path under `module`.
+
+    When `fallback` is given (on-disk reports), only rewrite when the source
+    file exists under `module` (as `<path>` or `src/<path>`), or under
+    `fallback` when `module != fallback`; otherwise leave `SF:` as written.
+    """
 
     def resolve(match: re.Match) -> str:
         path = normalize_path(match.group(2))
         if Path(path).is_absolute():
             return match.group(0)
-        return match.group(1) + (module / path).resolve().as_posix()
+        if fallback is None:
+            return match.group(1) + (module / path).resolve().as_posix()
+        found = _existing_source(module, path)
+        if found is None and module != fallback:
+            found = _existing_source(fallback, path)
+        return match.group(0) if found is None else match.group(1) + found.as_posix()
 
     return _LCOV_SF.sub(resolve, text)
 
@@ -596,11 +731,11 @@ def _report_texts(reports: list[Report], name: str) -> list[tuple[Report, str]]:
     return texts
 
 
-def _merge_lcov(reports: list[Report]) -> dict[str, FileCoverage]:
+def _merge_lcov(reports: list[Report], fallback: Path | None = None) -> dict[str, FileCoverage]:
     """Every report read as one, so a file named in two reports combines like a repeated record."""
 
     texts = [
-        text if report.module is None else _resolve_sources(text, report.module)
+        text if report.module is None else _resolve_sources(text, report.module, fallback)
         for report, text in _report_texts(reports, _LCOV_NAME)
     ]
     return parse_lcov("\n".join(texts))
@@ -647,6 +782,7 @@ def load_bundle(
 ) -> CoverageBundle:
     """Coverage from `reports`, or from every report on disk when it is None."""
 
+    on_disk = reports is None
     if reports is None:
         reports = _reports_on_disk(root)
     skip = {path for path, _ in previous & report_versions(root)} if previous else set()
@@ -655,7 +791,7 @@ def load_bundle(
     go_profile = _merge_go(reports)
     jacoco = _merge_jacoco(reports)
     return CoverageBundle(
-        lcov=_merge_lcov(reports),
+        lcov=_merge_lcov(reports, root.resolve() if on_disk else None),
         go_profile=go_profile or None,
         jacoco=jacoco or None,
         form_html=_merge_forms(root, skip),
