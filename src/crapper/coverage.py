@@ -156,8 +156,9 @@ def _reverse_key(
     items: list[tuple[str, str]],
     parts_of: list[tuple[str, list[str]]],
     source_parts: list[tuple[str, ...]],
+    exclude_own: bool = True,
 ) -> str | None:
-    own = {tuple(parts) for _candidate, parts in parts_of}
+    own = {tuple(parts) for _candidate, parts in parts_of} if exclude_own else set()
     reverse: list[str] = []
     for _candidate, parts in parts_of:
         for original, norm in items:
@@ -220,6 +221,7 @@ def _select_lcov_keys(
     source_path: str,
     source_parts: list[tuple[str, ...]],
     root: Path | None,
+    other_source_parts: list[tuple[str, ...]] | None = None,
 ) -> list[str]:
     """All unambiguous LCOV keys for one source file (direct matches plus any unique reverse suffix)."""
 
@@ -229,7 +231,12 @@ def _select_lcov_keys(
     if exact:
         if source_parts:
             remaining = [(original, norm) for original, norm in items if original not in exact]
-            reverse = _reverse_key(remaining, _nonempty_parts(direct), source_parts)
+            reverse = _reverse_key(
+                remaining,
+                _nonempty_parts(direct),
+                source_parts if other_source_parts is None else other_source_parts,
+                exclude_own=other_source_parts is None,
+            )
             if reverse is not None and not _is_root_file(root, reverse):
                 exact.append(reverse)
         return exact
@@ -274,7 +281,12 @@ def _candidate_groups(source_path: str, root: Path | None) -> tuple[list[str], l
     absolute = normalize_path((root / source_path).resolve().as_posix()) if source_path and root else ""
     direct = list(dict.fromkeys(value for value in (relative, absolute) if value))
     no_src = re.sub(r"^src/", "", relative)
-    absolute_no_src = re.sub(r"/src/", "/", absolute)
+    rel_no_src = re.sub(r"(^|/)src/", r"\1", relative)
+    absolute_no_src = (
+        normalize_path((root / rel_no_src).resolve().as_posix())
+        if root and rel_no_src and rel_no_src != relative
+        else ""
+    )
     stripped = list(
         dict.fromkeys(value for value in (no_src, absolute_no_src) if value and value not in direct)
     )
@@ -505,6 +517,7 @@ class CoverageBundle:
     jacoco: dict[str, list[JacocoMethod]] | None = None
     form_html: dict[str, dict[int, tuple[int, int]]] = field(default_factory=dict)
     source_parts: list[tuple[str, ...]] = field(default_factory=list)
+    _source_parts_by_path: dict[str, list[tuple[str, ...]]] = field(default_factory=dict)
     root: Path | None = None
 
     def has_data(self) -> bool:
@@ -520,13 +533,20 @@ class CoverageBundle:
         self.root = root
         found: list[tuple[str, ...]] = []
         seen: set[tuple[str, ...]] = set()
+        by_path: dict[str, list[tuple[str, ...]]] = {}
         for source in paths:
+            entry = by_path.setdefault(normalize_path(source), [])
             for candidate in _candidates(source, root):
                 parts = tuple(_segments(candidate))
-                if parts and parts not in seen:
+                if not parts:
+                    continue
+                if parts not in entry:
+                    entry.append(parts)
+                if parts not in seen:
                     seen.add(parts)
                     found.append(parts)
         self.source_parts = found
+        self._source_parts_by_path = by_path
 
     def percent_for(self, function: Function) -> float | None:
         if function.language == "java":
@@ -561,10 +581,20 @@ class CoverageBundle:
     def _html_lines(self, path: str) -> dict[int, tuple[int, int]] | None:
         return _lookup(self.form_html, path, self.source_parts, self.root)
 
+    def _other_source_parts(self, path: str) -> list[tuple[str, ...]]:
+        norm = normalize_path(path)
+        return [
+            parts
+            for source, entries in self._source_parts_by_path.items()
+            if source != norm
+            for parts in entries
+        ]
+
     def _lcov_lines(self, path: str) -> dict[int, tuple[int, int]] | None:
         if not self.lcov:
             return None
-        keys = _select_lcov_keys(list(self.lcov), path, self.source_parts, self.root)
+        other_parts = self._other_source_parts(path) if self._source_parts_by_path else None
+        keys = _select_lcov_keys(list(self.lcov), path, self.source_parts, self.root, other_parts)
         if not keys:
             return None
         if len(keys) == 1:
