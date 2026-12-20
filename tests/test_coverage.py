@@ -500,3 +500,62 @@ def test_lcov_does_not_leak_no_src_twin_or_root_file_reverse_suffix(tmp_path):
     filtered_bundle.bind_sources(["one/src/core.py"], tmp_path)
     one_tock = function(name="tock", path="one/src/core.py", language="python", start_line=1, end_line=2)
     assert filtered_bundle.percent_for(one_tock) == 0.0
+
+
+def test_lcov_unions_src_stripped_and_slash_src_root_without_self_collision(tmp_path):
+    """S1 & G1: own stripped aliases do not block reverse-suffix union, and /src/ in root is never stripped."""
+
+    # S1: checkout root path contains /src/ with a flat sub-package.
+    proj = tmp_path / "src" / "proj"
+    pkg_abs = (proj / "pkg" / "core.py").resolve().as_posix()
+    s1_lcov = parse_lcov(
+        f"SF:{pkg_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+        "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+    )
+    s1_bundle = CoverageBundle(lcov=s1_lcov)
+    s1_bundle.bind_sources(["pkg/core.py"], proj)
+    s1_tick = function(name="tick", path="pkg/core.py", language="python", start_line=1, end_line=2)
+    s1_tock = function(name="tock", path="pkg/core.py", language="python", start_line=5, end_line=6)
+    assert s1_bundle.percent_for(s1_tick) == 100.0
+    assert s1_bundle.percent_for(s1_tock) == 100.0
+
+    # G1 (c1 & c2): mixed rewritten absolute + outside-layout src/-stripped SF:core.py union.
+    for rel_path in ("src/core.py", "pkg/src/core.py"):
+        file_abs = (tmp_path / rel_path).resolve().as_posix()
+        g1_lcov = parse_lcov(
+            f"SF:{file_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+            "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+        )
+        g1_bundle = CoverageBundle(lcov=g1_lcov)
+        g1_bundle.bind_sources([rel_path], tmp_path)
+        tick = function(name="tick", path=rel_path, language="python", start_line=1, end_line=2)
+        tock = function(name="tock", path=rel_path, language="python", start_line=5, end_line=6)
+        assert g1_bundle.percent_for(tick) == 100.0
+        assert g1_bundle.percent_for(tock) == 100.0
+
+    # Two-package isolation: ambiguous SF:core.py is not absorbed when another source ends with core.py.
+    pkg_src_abs = (tmp_path / "pkg" / "src" / "core.py").resolve().as_posix()
+    ambiguous = CoverageBundle(
+        lcov=parse_lcov(
+            f"SF:{pkg_src_abs}\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n"
+            "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n"
+        )
+    )
+    ambiguous.bind_sources(["pkg/src/core.py", "other/src/core.py"], tmp_path)
+    pkg_tick = function(name="tick", path="pkg/src/core.py", language="python", start_line=1, end_line=2)
+    pkg_tock = function(name="tock", path="pkg/src/core.py", language="python", start_line=5, end_line=6)
+    assert ambiguous.percent_for(pkg_tick) == 100.0
+    assert ambiguous.percent_for(pkg_tock) == 0.0
+
+    # R1 with root=None: distinct bound core.py still prevents SF:core.py from leaking into src/core.py.
+    no_root = CoverageBundle(
+        lcov=parse_lcov(
+            "SF:core.py\nDA:1,1\nDA:2,1\nend_of_record\n"
+            "SF:src/core.py\nDA:1,0\nDA:2,0\nend_of_record\n"
+        )
+    )
+    no_root.bind_sources(["core.py", "src/core.py"], None)
+    left = function(name="left", path="core.py", language="python", start_line=1, end_line=2)
+    right = function(name="right", path="src/core.py", language="python", start_line=1, end_line=2)
+    assert no_root.percent_for(left) == 100.0
+    assert no_root.percent_for(right) == 0.0

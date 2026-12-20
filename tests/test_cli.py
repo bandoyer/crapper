@@ -1204,6 +1204,39 @@ def test_use_existing_coverage_real_python_two_packages(tmp_path, monkeypatch):
             None,
             id="r2-filtered-subpkg-does-not-merge-outside-root-lcov",
         ),
+        pytest.param(
+            {
+                "src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/lcov.info": "SF:core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="g1-python-root-src-stripped-mixed",
+        ),
+        pytest.param(
+            {
+                "pkg/src/core.py": "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n",
+                "target/coverage/python/pkg/lcov.info": "SF:core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="g1-python-pkg-src-stripped-mixed",
+        ),
+        pytest.param(
+            {
+                "src/core.ts": "export function tick(): number {\n  return 1;\n}\n\nexport function tock(): number {\n  return 2;\n}\n",
+                "target/coverage/typescript/lcov.info": "SF:core.ts\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+                "coverage/lcov.info": "SF:core.ts\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+            },
+            [],
+            {"tick": 100.0, "tock": 100.0},
+            None,
+            id="g1-typescript-root-src-stripped-mixed",
+        ),
     ],
 )
 def test_use_existing_coverage_infers_module_from_layout(tmp_path, monkeypatch, files, args, want, cwd_sub):
@@ -1237,6 +1270,26 @@ def test_use_existing_coverage_keeps_src_twin_isolated_for_absolute_sf(tmp_path)
 
     assert run(["--root", str(tmp_path), "--use-existing-coverage"]) == 0
     assert _snapshot_scores(tmp_path) == {"left": 100.0, "right": 0.0}
+
+
+def test_use_existing_coverage_unions_under_slash_src_root(tmp_path):
+    """S1: a checkout root path containing /src/ still unions flat sub-package + unmatched root reports."""
+
+    project = tmp_path / "src" / "proj"
+    _write(project, "pkg/core.py", "def tick():\n    return 1\n\n\ndef tock():\n    return 2\n")
+    _write(
+        project,
+        "target/coverage/python/pkg/lcov.info",
+        "SF:core.py\nDA:1,1\nDA:2,1\nDA:5,0\nDA:6,0\nend_of_record\n",
+    )
+    _write(
+        project,
+        "target/coverage/python/lcov.info",
+        "SF:core.py\nDA:1,0\nDA:2,0\nDA:5,1\nDA:6,1\nend_of_record\n",
+    )
+
+    assert run(["--root", str(project), "--use-existing-coverage"]) == 0
+    assert _snapshot_scores(project) == {"tick": 100.0, "tock": 100.0}
 
 
 def test_use_existing_coverage_handles_symlinked_target_dir(tmp_path):
