@@ -156,9 +156,8 @@ def _reverse_key(
     items: list[tuple[str, str]],
     parts_of: list[tuple[str, list[str]]],
     source_parts: list[tuple[str, ...]],
-    exclude_own: bool = True,
 ) -> str | None:
-    own = {tuple(parts) for _candidate, parts in parts_of} if exclude_own else set()
+    own = {tuple(parts) for _candidate, parts in parts_of}
     reverse: list[str] = []
     for _candidate, parts in parts_of:
         for original, norm in items:
@@ -235,7 +234,6 @@ def _select_lcov_keys(
                 remaining,
                 _nonempty_parts(direct),
                 source_parts if other_source_parts is None else other_source_parts,
-                exclude_own=other_source_parts is None,
             )
             if reverse is not None and not _is_root_file(root, reverse):
                 exact.append(reverse)
@@ -283,7 +281,7 @@ def _candidate_groups(source_path: str, root: Path | None) -> tuple[list[str], l
     no_src = re.sub(r"^src/", "", relative)
     rel_no_src = re.sub(r"(^|/)src/", r"\1", relative)
     absolute_no_src = (
-        normalize_path((root / rel_no_src).resolve().as_posix())
+        normalize_path((root.resolve() / rel_no_src).as_posix())
         if root and rel_no_src and rel_no_src != relative
         else ""
     )
